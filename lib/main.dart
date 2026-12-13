@@ -1,5 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
+import 'services/diagnostic_logger.dart';
+import 'services/rig_bank_service.dart';
 import 'services/usb_drive_service.dart';
 import 'ui/slot_manager_screen.dart';
 
@@ -12,10 +16,16 @@ class BaffleApp extends StatelessWidget {
   const BaffleApp({
     super.key,
     this.driveService,
+    this.rigBankService,
+    this.logger,
+    this.logExportDirectoryOverride,
     this.enableDrivePolling = true,
   });
 
   final UsbDriveService? driveService;
+  final RigBankService? rigBankService;
+  final DiagnosticLogger? logger;
+  final Directory? logExportDirectoryOverride;
   final bool enableDrivePolling;
 
   @override
@@ -48,6 +58,9 @@ class BaffleApp extends StatelessWidget {
       ),
       home: SlotManagerScreen(
         driveService: driveService,
+        rigBankService: rigBankService,
+        logger: logger,
+        logExportDirectoryOverride: logExportDirectoryOverride,
         enableDrivePolling: enableDrivePolling,
       ),
     );

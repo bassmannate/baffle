@@ -3,10 +3,15 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
-import '../../dsp/ir_processor.dart';
-import '../../models/device_profile.dart';
-import '../../models/ir_slot.dart';
-import '../../services/usb_drive_service.dart';
+import '../core/app_info.dart';
+import '../dsp/ir_processor.dart';
+import '../models/device_profile.dart';
+import '../models/ir_slot.dart';
+import '../services/diagnostic_logger.dart';
+import '../services/rig_bank_service.dart';
+import '../services/usb_drive_service.dart';
+import 'about_dialog.dart';
+import 'rig_bank_dialog.dart';
 import 'widgets/dsp_control_bar.dart';
 import 'widgets/slot_tile.dart';
 
@@ -16,10 +21,16 @@ class SlotManagerScreen extends StatefulWidget {
   const SlotManagerScreen({
     super.key,
     this.driveService,
+    this.rigBankService,
+    this.logger,
+    this.logExportDirectoryOverride,
     this.enableDrivePolling = true,
   });
 
   final UsbDriveService? driveService;
+  final RigBankService? rigBankService;
+  final DiagnosticLogger? logger;
+  final Directory? logExportDirectoryOverride;
   final bool enableDrivePolling;
 
   @override
@@ -29,7 +40,9 @@ class SlotManagerScreen extends StatefulWidget {
 class _SlotManagerScreenState extends State<SlotManagerScreen> {
   static const Duration _drivePollInterval = Duration(seconds: 2);
 
+  late final DiagnosticLogger _logger;
   late final UsbDriveService _driveService;
+  late final RigBankService _rigBankService;
   late final TextEditingController _pathController;
   Timer? _drivePollTimer;
 
@@ -61,9 +74,17 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   @override
   void initState() {
     super.initState();
-    _driveService = widget.driveService ?? UsbDriveService();
+    _logger = widget.logger ?? DiagnosticLogger.instance;
+    _driveService = widget.driveService ?? UsbDriveService(logger: _logger);
+    _rigBankService =
+        widget.rigBankService ?? RigBankService(logger: _logger);
     _pathController = TextEditingController();
     _slots = _createEmptySlots(_selectedProfile.slotCount);
+    _logger.info(
+      LogCategory.app,
+      '${AppInfo.appName} v${AppInfo.appVersion} ready on '
+      '${Platform.operatingSystem} (profile: ${_selectedProfile.name}).',
+    );
     _refreshDrives();
     if (widget.enableDrivePolling) {
       _drivePollTimer = Timer.periodic(
@@ -114,14 +135,41 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
 
     bool shouldAutoScan = false;
     try {
+      final previousDrives = _detectedDrives;
       final drives = await _driveService.detectUsbDrives();
       if (!mounted) return;
+
+      // Log only actual USB mount/unmount state transitions — never routine
+      // unchanged 2-second poll ticks.
+      final previousPaths = previousDrives.map((d) => d.path).toSet();
+      final currentPaths = drives.map((d) => d.path).toSet();
+      for (final drive in drives) {
+        if (!previousPaths.contains(drive.path)) {
+          _logger.info(
+            LogCategory.usb,
+            'USB drive mounted: ${drive.label}'
+            '${drive.looksLikeSonicIr ? ' [SonicIR]' : ''} (${drive.path})',
+          );
+        }
+      }
+      for (final drive in previousDrives) {
+        if (!currentPaths.contains(drive.path)) {
+          _logger.info(
+            LogCategory.usb,
+            'USB drive unmounted: ${drive.label} (${drive.path})',
+          );
+        }
+      }
 
       final activeDriveRemoved = _selectedDrivePath != null &&
           !drives.any((d) => d.path == _selectedDrivePath);
 
       if (activeDriveRemoved) {
         final removedPath = _selectedDrivePath!;
+        _logger.warn(
+          LogCategory.usb,
+          'Active USB drive disconnected ($removedPath); cleared slot workspace.',
+        );
         setState(() {
           _detectedDrives = drives;
           _selectedDrivePath = null;
@@ -153,6 +201,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
           _detectedDrives = drives;
         });
       }
+    } catch (e) {
+      _logger.error(LogCategory.usb, 'USB drive detection error: $e');
     } finally {
       _isPollingDrives = false;
       if (!isBackgroundPoll && mounted) {
@@ -175,6 +225,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     if (!mounted || picked == null || picked.isEmpty) {
       return;
     }
+    _logger.info(LogCategory.usb, 'Selected drive folder manually: "$picked"');
     setState(() {
       _pathController.text = picked;
       _selectedDrivePath = _detectedDrives.any((d) => d.path == picked)
@@ -219,6 +270,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         _errorBannerMessage = 'Could not scan "$drivePath": ${e.message}';
       });
     } catch (e) {
+      _logger.error(LogCategory.usb, 'Unexpected scan error on "$drivePath": $e');
       if (!mounted) return;
       setState(() {
         _errorBannerMessage = 'Scan error: $e';
@@ -239,6 +291,11 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     }
     final filePath = files.first;
     final cleanName = IrSlot.sanitizeFromFilePath(filePath);
+    _logger.info(
+      LogCategory.app,
+      'Assigned "${IrSlot.extractBaseName(filePath)}" -> slot '
+      '${_slots[slotIndex].formattedSlotNumber} ("$cleanName").',
+    );
     setState(() {
       final current = _slots[slotIndex];
       _slots[slotIndex] = current.copyWith(
@@ -277,6 +334,19 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       assignedCount++;
     }
 
+    _logger.info(
+      LogCategory.app,
+      'Batch imported $assignedCount WAV file(s)'
+      '${skippedCount > 0 ? ' ($skippedCount skipped: all slots occupied)' : ''}.',
+    );
+    if (skippedCount > 0) {
+      _logger.warn(
+        LogCategory.app,
+        'Skipped $skippedCount WAV file(s) during batch import because all '
+        '${_selectedProfile.slotCount} slots are occupied.',
+      );
+    }
+
     setState(() {
       _slots = updated;
       if (skippedCount > 0) {
@@ -289,8 +359,12 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   }
 
   void _clearSlot(int slotIndex) {
+    final current = _slots[slotIndex];
+    _logger.debug(
+      LogCategory.app,
+      'Cleared slot ${current.formattedSlotNumber} ("${current.displayName}").',
+    );
     setState(() {
-      final current = _slots[slotIndex];
       _slots[slotIndex] = current.copyWith(
         displayName: '',
         sourceFilePath: null,
@@ -373,6 +447,61 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       }
       _slots[slotIndex] = updatedSlot;
     });
+    _logger.info(
+      LogCategory.app,
+      'Renamed slot ${slot.formattedSlotNumber}: "${slot.displayName}" -> "$clean".',
+    );
+  }
+
+  Future<void> _openRigBanksDialog() async {
+    final drivePath = _pathController.text.trim();
+    final selection = await showDialog<RigBankLoadSelection>(
+      context: context,
+      builder: (dialogContext) => RigBankDialog(
+        rigBankService: _rigBankService,
+        currentSlots: _slots,
+        activeProfile: _selectedProfile,
+        activeDrivePath: drivePath.isNotEmpty ? drivePath : null,
+      ),
+    );
+    if (!mounted || selection == null) {
+      return;
+    }
+
+    final bank = selection.loadedBank.bank;
+    setState(() {
+      _slots = selection.loadedBank.slots;
+      _displacedRootWavs = const <String>[];
+      _corruptFiles = const <String>[];
+      _errorBannerMessage = null;
+      _lastSyncResult = null;
+      _statusBannerMessage = selection.syncImmediately
+          ? null
+          : 'Loaded Rig Bank "${bank.name}" (${bank.occupiedSlotCount}/${_selectedProfile.slotCount} slots). Click Sync to Pedal to write to hardware.';
+    });
+
+    if (selection.syncImmediately && drivePath.isNotEmpty) {
+      await _syncToPedal();
+    }
+  }
+
+  Future<void> _openAboutDialog() async {
+    final driveSummaries = _detectedDrives.map((d) {
+      final base = d.label.contains(d.path) ? d.label : '${d.label} (${d.path})';
+      return d.looksLikeSonicIr ? '$base [SonicIR]' : base;
+    }).toList();
+    final activePath = _pathController.text.trim();
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AboutDiagnosticsDialog(
+        logger: _logger,
+        activeProfile: _selectedProfile,
+        detectedDrives: driveSummaries,
+        activeDrivePath: activePath.isNotEmpty ? activePath : null,
+        logExportDirectoryOverride: widget.logExportDirectoryOverride,
+      ),
+    );
   }
 
   Future<void> _syncToPedal() async {
@@ -917,11 +1046,31 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                 label: const Text('Scan Drive'),
               ),
 
+              OutlinedButton.icon(
+                key: const ValueKey<String>('rig_banks_button'),
+                onPressed: _isBusy ? null : _openRigBanksDialog,
+                icon: const Icon(Icons.library_music_outlined, size: 17),
+                label: const Text('Rig Banks'),
+              ),
+
               FilledButton.icon(
                 key: const ValueKey<String>('sync_to_pedal_button'),
                 onPressed: _isBusy ? null : _syncToPedal,
                 icon: const Icon(Icons.sync, size: 18),
                 label: const Text('Sync to Pedal'),
+              ),
+
+              IconButton(
+                key: const ValueKey<String>('about_diagnostics_button'),
+                tooltip: 'About & Diagnostics',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints.tightFor(
+                  width: 36,
+                  height: 36,
+                ),
+                padding: EdgeInsets.zero,
+                onPressed: _openAboutDialog,
+                icon: const Icon(Icons.info_outline, size: 20),
               ),
             ],
           ),

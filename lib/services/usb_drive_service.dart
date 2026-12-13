@@ -5,6 +5,7 @@ import '../dsp/ir_processor.dart';
 import '../dsp/wav_codec.dart';
 import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
+import 'diagnostic_logger.dart';
 
 /// Represents a detected mounted USB volume or removable drive path.
 class DetectedDrive {
@@ -144,6 +145,7 @@ class UsbDriveService {
   UsbDriveService({
     IrProcessor? processor,
     WavDecoder? decoder,
+    DiagnosticLogger? logger,
     DateTime Function()? nowProvider,
     Future<List<DetectedDrive>> Function()? driveDetectorOverride,
     Future<String?> Function({String? initialDirectory})? folderPickerOverride,
@@ -151,13 +153,16 @@ class UsbDriveService {
       bool allowMultiple,
       String? initialDirectory,
     })? wavPickerOverride,
-  })  : _processor = processor ?? const IrProcessor(),
+  })  : _logger = logger ?? DiagnosticLogger.instance,
+        _processor = processor ??
+            IrProcessor(logger: logger ?? DiagnosticLogger.instance),
         _decoder = decoder ?? const WavDecoder(),
         _nowProvider = nowProvider ?? DateTime.now,
         _driveDetectorOverride = driveDetectorOverride,
         _folderPickerOverride = folderPickerOverride,
         _wavPickerOverride = wavPickerOverride;
 
+  final DiagnosticLogger _logger;
   final IrProcessor _processor;
   final WavDecoder _decoder;
   final DateTime Function() _nowProvider;
@@ -546,6 +551,10 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final normalizedPath = _normalizeDirectoryPath(drivePath);
     final dir = Directory(normalizedPath);
     if (!await dir.exists()) {
+      _logger.error(
+        LogCategory.usb,
+        'Scan failed: drive directory does not exist ($normalizedPath).',
+      );
       throw FileSystemException(
         'Drive directory does not exist.',
         normalizedPath,
@@ -674,6 +683,31 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
     }
 
+    final occupiedCount =
+        slots.where((s) => s.status == SlotStatus.onPedal).length;
+    _logger.info(
+      LogCategory.usb,
+      'Scanned "$normalizedPath" (${profile.name}): '
+      '$occupiedCount/${profile.slotCount} valid slot(s), '
+      '${corruptFiles.length} corrupt, '
+      '${displacedRootWavs.length} displaced root WAV(s), '
+      '${foundIndexFiles.length} index file(s) '
+      '${foundIndexFiles.isNotEmpty ? '(${foundIndexFiles.join(', ')})' : ''}'
+      '${ignoredEntries.isNotEmpty ? ', ${ignoredEntries.length} ignored OS entry(ies)' : ''}.',
+    );
+    if (corruptFiles.isNotEmpty) {
+      _logger.warn(
+        LogCategory.usb,
+        'Corrupt/unreadable WAV(s) on "$normalizedPath": ${corruptFiles.join(', ')}',
+      );
+    }
+    if (displacedRootWavs.isNotEmpty) {
+      _logger.warn(
+        LogCategory.usb,
+        'Displaced/unprefixed root WAV(s) on "$normalizedPath": ${displacedRootWavs.join(', ')}',
+      );
+    }
+
     return DriveScanResult(
       drivePath: normalizedPath,
       profile: profile,
@@ -700,277 +734,324 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     void Function(String message, double progress)? onProgress,
   }) async {
     final normalizedDrivePath = _normalizeDirectoryPath(drivePath);
-    final driveDir = Directory(normalizedDrivePath);
-    if (!await driveDir.exists()) {
-      throw FileSystemException(
-        'Target drive directory does not exist.',
-        normalizedDrivePath,
-      );
-    }
-    if (slots.length != profile.slotCount) {
-      throw ArgumentError.value(
-        slots.length,
-        'slots.length',
-        'Expected ${profile.slotCount} slots for ${profile.name}.',
-      );
-    }
-
-    final effectiveOptions = dspOptions.copyWith(
-      targetSampleRate: profile.sampleRate,
-      targetLengthSamples: profile.sampleLength,
-    );
-
-    // Phase 1: Pre-convert all pending source WAVs in memory before touching
-    // any files on the pedal USB drive.
-    final pendingSlots = slots
-        .where((s) => s.status == SlotStatus.pendingConvert)
-        .toList();
-    final conversions = <int, _PreparedConversion>{};
-
-    for (int i = 0; i < pendingSlots.length; i++) {
-      final slot = pendingSlots[i];
-      final sourcePath = slot.sourceFilePath;
-      if (sourcePath == null || sourcePath.isEmpty) {
-        throw StateError(
-          'Slot ${slot.formattedSlotNumber} is pending conversion but has no source path.',
-        );
-      }
-
-      onProgress?.call(
-        'Converting slot ${slot.formattedSlotNumber}: ${slot.displayName}...',
-        pendingSlots.isEmpty ? 0.2 : 0.05 + 0.45 * (i / pendingSlots.length),
-      );
-
-      final sourceFile = File(sourcePath);
-      if (!await sourceFile.exists()) {
+    try {
+      final driveDir = Directory(normalizedDrivePath);
+      if (!await driveDir.exists()) {
         throw FileSystemException(
-          'Source WAV file not found for slot ${slot.formattedSlotNumber}.',
-          sourcePath,
-        );
-      }
-
-      final rawBytes = await sourceFile.readAsBytes();
-      final result = _processor.process(rawBytes, options: effectiveOptions);
-      if (result.wavBytes.length != profile.expectedWavByteSize) {
-        throw StateError(
-          'Converted WAV for slot ${slot.formattedSlotNumber} produced '
-          '${result.wavBytes.length} bytes (expected ${profile.expectedWavByteSize}).',
-        );
-      }
-
-      final targetName = slot.targetFileName(profile)!;
-      conversions[slot.slotNumber] = _PreparedConversion(
-        slot: slot,
-        targetFileName: targetName,
-        wavBytes: result.wavBytes,
-      );
-    }
-
-    // Phase 2: Inspect current drive root to identify files to archive vs keep.
-    onProgress?.call('Inspecting pedal drive root...', 0.55);
-
-    final indexTargetsLower =
-        profile.indexFilesToDelete.map((e) => e.toLowerCase()).toSet();
-    final currentRootWavs = <File>[];
-    final currentRootWavNamesLower = <String>{};
-    final indexFilesOnDrive = <File>[];
-
-    await for (final entity
-        in driveDir.list(recursive: false, followLinks: false)) {
-      final name = IrSlot.extractBaseName(entity.path);
-      if (name.isEmpty || isIgnoredSystemEntry(name) || entity is! File) {
-        continue;
-      }
-      if (indexTargetsLower.contains(name.toLowerCase())) {
-        indexFilesOnDrive.add(entity);
-        continue;
-      }
-      if (name.toLowerCase().endsWith('.wav')) {
-        currentRootWavs.add(entity);
-        currentRootWavNamesLower.add(name.toLowerCase());
-      }
-    }
-
-    final preservedExistingNamesLower = <String>{};
-    for (final slot in slots) {
-      if ((slot.status == SlotStatus.onPedal ||
-              slot.status == SlotStatus.renamed) &&
-          slot.existingDriveFileName != null) {
-        final lowerName = slot.existingDriveFileName!.toLowerCase();
-        if (currentRootWavNamesLower.contains(lowerName)) {
-          preservedExistingNamesLower.add(lowerName);
-        }
-      }
-    }
-
-    final filesToBackup = <File>[];
-    for (final wavFile in currentRootWavs) {
-      final name = IrSlot.extractBaseName(wavFile.path);
-      if (!preservedExistingNamesLower.contains(name.toLowerCase())) {
-        filesToBackup.add(wavFile);
-      }
-    }
-
-    // Phase 3: Move displaced/replaced/cleared/corrupt WAVs to _baffle_backup.
-    String? backupDirPath;
-    final backedUpFiles = <String>[];
-
-    if (filesToBackup.isNotEmpty) {
-      onProgress?.call(
-        'Archiving ${filesToBackup.length} file(s) to _baffle_backup/...',
-        0.65,
-      );
-      final backupDir = await _createUniqueBackupDirectory(normalizedDrivePath);
-      backupDirPath = backupDir.path;
-
-      for (final file in filesToBackup) {
-        final baseName = IrSlot.extractBaseName(file.path);
-        final destPath = _uniqueDestPath(backupDir.path, baseName);
-        await _moveFile(file, destPath);
-        backedUpFiles.add(baseName);
-      }
-    }
-
-    // Phase 4: Safely rename/reorder preserved pedal files via 2-phase staging.
-    onProgress?.call('Arranging dial slots 01..${profile.slotCount}...', 0.75);
-
-    final stagedRenames = <_StagedRename>[];
-    final stageTag = _nowProvider().microsecondsSinceEpoch;
-    int unchangedCount = 0;
-    int renamedCount = 0;
-
-    for (final slot in slots) {
-      if (slot.status != SlotStatus.onPedal &&
-          slot.status != SlotStatus.renamed) {
-        continue;
-      }
-
-      final existingName = slot.existingDriveFileName;
-      final targetName = slot.targetFileName(profile)!;
-      if (existingName == null ||
-          !File(_joinPath(normalizedDrivePath, existingName)).existsSync()) {
-        throw FileSystemException(
-          'Expected pedal file "$existingName" missing during sync.',
+          'Target drive directory does not exist.',
           normalizedDrivePath,
         );
       }
-
-      if (existingName == targetName) {
-        unchangedCount++;
-        continue;
+      if (slots.length != profile.slotCount) {
+        throw ArgumentError.value(
+          slots.length,
+          'slots.length',
+          'Expected ${profile.slotCount} slots for ${profile.name}.',
+        );
       }
 
-      final srcFile = File(_joinPath(normalizedDrivePath, existingName));
-      final stagedPath = _joinPath(
-        normalizedDrivePath,
-        '_baffle_stage_${slot.formattedSlotNumber}_$stageTag.tmp',
+      final effectiveOptions = dspOptions.copyWith(
+        targetSampleRate: profile.sampleRate,
+        targetLengthSamples: profile.sampleLength,
       );
-      await _moveFile(srcFile, stagedPath);
-      stagedRenames.add(
-        _StagedRename(
-          slotNumber: slot.slotNumber,
-          stagedFilePath: stagedPath,
+
+      final pendingSlots = slots
+          .where((s) => s.status == SlotStatus.pendingConvert)
+          .toList();
+      final activeCount = slots.where((s) => s.isActive).length;
+      _logger.info(
+        LogCategory.sync,
+        'Starting sync to "$normalizedDrivePath" (${profile.name}): '
+        '$activeCount active slot(s), ${pendingSlots.length} pending DSP conversion(s).',
+      );
+
+      // Phase 1: Pre-convert all pending source WAVs in memory before touching
+      // any files on the pedal USB drive.
+      final conversions = <int, _PreparedConversion>{};
+
+      for (int i = 0; i < pendingSlots.length; i++) {
+        final slot = pendingSlots[i];
+        final sourcePath = slot.sourceFilePath;
+        if (sourcePath == null || sourcePath.isEmpty) {
+          throw StateError(
+            'Slot ${slot.formattedSlotNumber} is pending conversion but has no source path.',
+          );
+        }
+
+        onProgress?.call(
+          'Converting slot ${slot.formattedSlotNumber}: ${slot.displayName}...',
+          pendingSlots.isEmpty ? 0.2 : 0.05 + 0.45 * (i / pendingSlots.length),
+        );
+
+        final sourceFile = File(sourcePath);
+        if (!await sourceFile.exists()) {
+          throw FileSystemException(
+            'Source WAV file not found for slot ${slot.formattedSlotNumber}.',
+            sourcePath,
+          );
+        }
+
+        final rawBytes = await sourceFile.readAsBytes();
+        final result = _processor.process(
+          rawBytes,
+          options: effectiveOptions,
+          sourceLabel:
+              'Slot ${slot.formattedSlotNumber} (${IrSlot.extractBaseName(sourcePath)})',
+        );
+        if (result.wavBytes.length != profile.expectedWavByteSize) {
+          throw StateError(
+            'Converted WAV for slot ${slot.formattedSlotNumber} produced '
+            '${result.wavBytes.length} bytes (expected ${profile.expectedWavByteSize}).',
+          );
+        }
+
+        final targetName = slot.targetFileName(profile)!;
+        conversions[slot.slotNumber] = _PreparedConversion(
+          slot: slot,
           targetFileName: targetName,
-        ),
+          wavBytes: result.wavBytes,
+        );
+      }
+
+      // Phase 2: Inspect current drive root to identify files to archive vs keep.
+      onProgress?.call('Inspecting pedal drive root...', 0.55);
+
+      final indexTargetsLower =
+          profile.indexFilesToDelete.map((e) => e.toLowerCase()).toSet();
+      final currentRootWavs = <File>[];
+      final currentRootWavNamesLower = <String>{};
+      final indexFilesOnDrive = <File>[];
+
+      await for (final entity
+          in driveDir.list(recursive: false, followLinks: false)) {
+        final name = IrSlot.extractBaseName(entity.path);
+        if (name.isEmpty || isIgnoredSystemEntry(name) || entity is! File) {
+          continue;
+        }
+        if (indexTargetsLower.contains(name.toLowerCase())) {
+          indexFilesOnDrive.add(entity);
+          continue;
+        }
+        if (name.toLowerCase().endsWith('.wav')) {
+          currentRootWavs.add(entity);
+          currentRootWavNamesLower.add(name.toLowerCase());
+        }
+      }
+
+      final preservedExistingNamesLower = <String>{};
+      for (final slot in slots) {
+        if ((slot.status == SlotStatus.onPedal ||
+                slot.status == SlotStatus.renamed) &&
+            slot.existingDriveFileName != null) {
+          final lowerName = slot.existingDriveFileName!.toLowerCase();
+          if (currentRootWavNamesLower.contains(lowerName)) {
+            preservedExistingNamesLower.add(lowerName);
+          }
+        }
+      }
+
+      final filesToBackup = <File>[];
+      for (final wavFile in currentRootWavs) {
+        final name = IrSlot.extractBaseName(wavFile.path);
+        if (!preservedExistingNamesLower.contains(name.toLowerCase())) {
+          filesToBackup.add(wavFile);
+        }
+      }
+
+      // Phase 3: Move displaced/replaced/cleared/corrupt WAVs to _baffle_backup.
+      String? backupDirPath;
+      final backedUpFiles = <String>[];
+
+      if (filesToBackup.isNotEmpty) {
+        onProgress?.call(
+          'Archiving ${filesToBackup.length} file(s) to _baffle_backup/...',
+          0.65,
+        );
+        final backupDir =
+            await _createUniqueBackupDirectory(normalizedDrivePath);
+        backupDirPath = backupDir.path;
+
+        for (final file in filesToBackup) {
+          final baseName = IrSlot.extractBaseName(file.path);
+          final destPath = _uniqueDestPath(backupDir.path, baseName);
+          await _moveFile(file, destPath);
+          backedUpFiles.add(baseName);
+        }
+        _logger.info(
+          LogCategory.sync,
+          'Archived ${backedUpFiles.length} file(s) to "$backupDirPath": '
+          '${backedUpFiles.join(', ')}',
+        );
+      }
+
+      // Phase 4: Safely rename/reorder preserved pedal files via 2-phase staging.
+      onProgress?.call(
+          'Arranging dial slots 01..${profile.slotCount}...', 0.75);
+
+      final stagedRenames = <_StagedRename>[];
+      final stageTag = _nowProvider().microsecondsSinceEpoch;
+      int unchangedCount = 0;
+      int renamedCount = 0;
+
+      for (final slot in slots) {
+        if (slot.status != SlotStatus.onPedal &&
+            slot.status != SlotStatus.renamed) {
+          continue;
+        }
+
+        final existingName = slot.existingDriveFileName;
+        final targetName = slot.targetFileName(profile)!;
+        if (existingName == null ||
+            !File(_joinPath(normalizedDrivePath, existingName)).existsSync()) {
+          throw FileSystemException(
+            'Expected pedal file "$existingName" missing during sync.',
+            normalizedDrivePath,
+          );
+        }
+
+        if (existingName == targetName) {
+          unchangedCount++;
+          continue;
+        }
+
+        final srcFile = File(_joinPath(normalizedDrivePath, existingName));
+        final stagedPath = _joinPath(
+          normalizedDrivePath,
+          '_baffle_stage_${slot.formattedSlotNumber}_$stageTag.tmp',
+        );
+        await _moveFile(srcFile, stagedPath);
+        stagedRenames.add(
+          _StagedRename(
+            slotNumber: slot.slotNumber,
+            stagedFilePath: stagedPath,
+            targetFileName: targetName,
+          ),
+        );
+      }
+
+      for (final staged in stagedRenames) {
+        final finalPath = _joinPath(normalizedDrivePath, staged.targetFileName);
+        await _moveFile(File(staged.stagedFilePath), finalPath);
+        renamedCount++;
+      }
+      if (renamedCount > 0) {
+        _logger.info(
+          LogCategory.sync,
+          'Renamed/reordered $renamedCount pedal slot file(s) via 2-phase staging.',
+        );
+      }
+
+      // Phase 5: Write converted WAV files for pendingConvert slots.
+      onProgress?.call('Writing converted IR files to pedal...', 0.85);
+      int convertedCount = 0;
+      for (final slot in slots) {
+        final prepared = conversions[slot.slotNumber];
+        if (prepared == null) {
+          continue;
+        }
+        final outPath = _joinPath(normalizedDrivePath, prepared.targetFileName);
+        final outFile = File(outPath);
+        await outFile.writeAsBytes(prepared.wavBytes, flush: true);
+        convertedCount++;
+      }
+
+      // Phase 6: Delete FILELIST (or profile index files) so SonicIR re-indexes.
+      onProgress?.call('Clearing pedal index cache...', 0.92);
+      final deletedIndexFiles = <String>[];
+      for (final indexFile in indexFilesOnDrive) {
+        if (await indexFile.exists()) {
+          final name = IrSlot.extractBaseName(indexFile.path);
+          await indexFile.delete();
+          deletedIndexFiles.add(name);
+        }
+      }
+      if (deletedIndexFiles.isNotEmpty) {
+        _logger.info(
+          LogCategory.sync,
+          'Deleted pedal index file(s) for re-indexing: ${deletedIndexFiles.join(', ')}',
+        );
+      }
+
+      // Phase 7: Verify all active slot files exist and check exact byte size.
+      onProgress?.call('Verifying written WAV files...', 0.97);
+      final verifiedSlots = <SyncedSlotVerification>[];
+      final warnings = <String>[];
+
+      for (final slot in slots) {
+        if (!slot.isActive) {
+          continue;
+        }
+        final targetName = slot.targetFileName(profile)!;
+        final targetFile = File(_joinPath(normalizedDrivePath, targetName));
+        if (!await targetFile.exists()) {
+          throw StateError(
+            'Verification failed: expected slot file "$targetName" does not exist after sync.',
+          );
+        }
+
+        final byteSize = await targetFile.length();
+        final wasConverted = conversions.containsKey(slot.slotNumber);
+        final wasRenamed =
+            !wasConverted && slot.existingDriveFileName != targetName;
+        final matchesSpec = byteSize == profile.expectedWavByteSize;
+
+        if (wasConverted && !matchesSpec) {
+          throw StateError(
+            'Verification failed: converted file "$targetName" is $byteSize bytes '
+            '(expected ${profile.expectedWavByteSize} bytes).',
+          );
+        }
+
+        if (!matchesSpec) {
+          final warning = 'Existing pedal file "$targetName" is $byteSize bytes '
+              '(expected ${profile.expectedWavByteSize} bytes).';
+          warnings.add(warning);
+          _logger.warn(LogCategory.sync, warning);
+        }
+
+        verifiedSlots.add(
+          SyncedSlotVerification(
+            slotNumber: slot.slotNumber,
+            fileName: targetName,
+            byteSize: byteSize,
+            wasConverted: wasConverted,
+            wasRenamed: wasRenamed,
+            sizeMatchesSpec: matchesSpec,
+          ),
+        );
+      }
+
+      onProgress?.call('Sync complete.', 1.0);
+      _logger.info(
+        LogCategory.sync,
+        'Sync complete on "$normalizedDrivePath": '
+        '${verifiedSlots.length} slot(s) verified '
+        '($convertedCount converted, $renamedCount renamed, $unchangedCount unchanged), '
+        '${backedUpFiles.length} backed up, '
+        '${deletedIndexFiles.isNotEmpty ? 'deleted ${deletedIndexFiles.join(', ')}' : 'no FILELIST present'}.',
       );
-    }
 
-    for (final staged in stagedRenames) {
-      final finalPath = _joinPath(normalizedDrivePath, staged.targetFileName);
-      await _moveFile(File(staged.stagedFilePath), finalPath);
-      renamedCount++;
-    }
-
-    // Phase 5: Write converted WAV files for pendingConvert slots.
-    onProgress?.call('Writing converted IR files to pedal...', 0.85);
-    int convertedCount = 0;
-    for (final slot in slots) {
-      final prepared = conversions[slot.slotNumber];
-      if (prepared == null) {
-        continue;
-      }
-      final outPath = _joinPath(normalizedDrivePath, prepared.targetFileName);
-      final outFile = File(outPath);
-      await outFile.writeAsBytes(prepared.wavBytes, flush: true);
-      convertedCount++;
-    }
-
-    // Phase 6: Delete FILELIST (or profile index files) so SonicIR re-indexes.
-    onProgress?.call('Clearing pedal index cache...', 0.92);
-    final deletedIndexFiles = <String>[];
-    for (final indexFile in indexFilesOnDrive) {
-      if (await indexFile.exists()) {
-        final name = IrSlot.extractBaseName(indexFile.path);
-        await indexFile.delete();
-        deletedIndexFiles.add(name);
-      }
-    }
-
-    // Phase 7: Verify all active slot files exist and check exact byte size.
-    onProgress?.call('Verifying written WAV files...', 0.97);
-    final verifiedSlots = <SyncedSlotVerification>[];
-    final warnings = <String>[];
-
-    for (final slot in slots) {
-      if (!slot.isActive) {
-        continue;
-      }
-      final targetName = slot.targetFileName(profile)!;
-      final targetFile = File(_joinPath(normalizedDrivePath, targetName));
-      if (!await targetFile.exists()) {
-        throw StateError(
-          'Verification failed: expected slot file "$targetName" does not exist after sync.',
-        );
-      }
-
-      final byteSize = await targetFile.length();
-      final wasConverted = conversions.containsKey(slot.slotNumber);
-      final wasRenamed =
-          !wasConverted && slot.existingDriveFileName != targetName;
-      final matchesSpec = byteSize == profile.expectedWavByteSize;
-
-      if (wasConverted && !matchesSpec) {
-        throw StateError(
-          'Verification failed: converted file "$targetName" is $byteSize bytes '
-          '(expected ${profile.expectedWavByteSize} bytes).',
-        );
-      }
-
-      if (!matchesSpec) {
-        warnings.add(
-          'Existing pedal file "$targetName" is $byteSize bytes '
-          '(expected ${profile.expectedWavByteSize} bytes).',
-        );
-      }
-
-      verifiedSlots.add(
-        SyncedSlotVerification(
-          slotNumber: slot.slotNumber,
-          fileName: targetName,
-          byteSize: byteSize,
-          wasConverted: wasConverted,
-          wasRenamed: wasRenamed,
-          sizeMatchesSpec: matchesSpec,
-        ),
+      return SyncResult(
+        drivePath: normalizedDrivePath,
+        syncedSlotCount: verifiedSlots.length,
+        convertedCount: convertedCount,
+        renamedCount: renamedCount,
+        unchangedCount: unchangedCount,
+        backedUpFileCount: backedUpFiles.length,
+        backedUpFiles: backedUpFiles,
+        backupDirectoryPath: backupDirPath,
+        indexFileDeleted: deletedIndexFiles.isNotEmpty,
+        deletedIndexFiles: deletedIndexFiles,
+        verifiedSlots: verifiedSlots,
+        warnings: warnings,
       );
+    } catch (e) {
+      _logger.error(
+        LogCategory.sync,
+        'Sync failed on "$normalizedDrivePath": $e',
+      );
+      rethrow;
     }
-
-    onProgress?.call('Sync complete.', 1.0);
-
-    return SyncResult(
-      drivePath: normalizedDrivePath,
-      syncedSlotCount: verifiedSlots.length,
-      convertedCount: convertedCount,
-      renamedCount: renamedCount,
-      unchangedCount: unchangedCount,
-      backedUpFileCount: backedUpFiles.length,
-      backedUpFiles: backedUpFiles,
-      backupDirectoryPath: backupDirPath,
-      indexFileDeleted: deletedIndexFiles.isNotEmpty,
-      deletedIndexFiles: deletedIndexFiles,
-      verifiedSlots: verifiedSlots,
-      warnings: warnings,
-    );
   }
 
   Future<bool> _probeLooksLikeSonicIr(String dirPath) async {

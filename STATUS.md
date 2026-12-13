@@ -15,6 +15,15 @@
 - [x] Build dark-mode Material 3 SonicIR 11-slot manager & batch DSP UI (`lib/ui/slot_manager_screen.dart`, `lib/ui/widgets/dsp_control_bar.dart`, `lib/ui/widgets/slot_tile.dart`, `lib/main.dart`) with automatic startup drive selection & scanning, compact Refresh Drives button, 2-second live USB hotplug mount/unmount polling, Peak/RMS normalization controls, cosine fade toggle/length slider, batch WAV import, `ReorderableListView` drag-and-drop slot ordering, inline rename dialog, drive warning banner, and post-sync safe-eject confirmation dialog.
 - [x] Add unit and widget tests in `test/services/usb_drive_service_test.dart`, `test/ui/slot_manager_test.dart`, and `test/widget_test.dart`.
 
-## Milestone 3: Android SAF USB OTG & Automated Release Builds *(Planned)*
+## Milestone 3A: App Diagnostics, About UI, and Local Rig Bank Storage *(Complete)*
+- [x] Define single-source-of-truth app metadata constants (`lib/core/app_info.dart`: `appName`, `appVersion`, `appId`, `repoUrl`, `platformChannelName`).
+- [x] Implement pure-Dart bounded ring-buffer `DiagnosticLogger` (`lib/services/diagnostic_logger.dart`, default 500 entries) capturing timestamps, severities (`debug`, `info`, `warn`, `error`), and categories (`USB`, `DSP`, `SYNC`, `BANK`, `APP`), with `clear()` and full plain-text `exportReport()` formatting.
+- [x] Wire `DiagnosticLogger` across `IrProcessor`, `UsbDriveService`, `RigBankService`, and `SlotManagerScreen` (logging mount/unmount state transitions, scan summaries, DSP conversions, `_baffle_backup/` archiving, `FILELIST` deletion, Rig Bank CRUD, and errors without flooding routine 2-second unchanged hotplug polls).
+- [x] Build the About & Tester Diagnostics dialog (`lib/ui/about_dialog.dart`) launched from the top header Info button, displaying app metadata + **Copy Repo URL**, OS/Dart/Flutter environment info, Sonicake SonicIR and M-Vave IR Box hardware specs, live scrollable monospace log viewer with **Clear Logs**, **Copy Logs to Clipboard**, and **Save Log File (.log)** (`baffle_diagnostics_YYYYMMDD_HHMMSS.log`).
+- [x] Implement zero-dependency cross-platform `PlatformPaths` (`lib/services/platform_paths.dart`) and Android `MethodChannel('io.github.bassmannate.baffle/platform')` (`MainActivity.kt`) alongside portable `RigBankService` (`lib/services/rig_bank_service.dart`) storing self-contained `<banks_dir>/<id>/` folders (`bank.json` + `slot_01.wav`..`slot_11.wav`) with `listBanks`, `saveBank`, `loadBank`, `renameBank`, and `deleteBank`.
+- [x] Build the Rig Banks manager dialog (`lib/ui/rig_bank_dialog.dart`) integrated into the top header to save, load, load & sync (via the safe `_baffle_backup/` + `FILELIST` pipeline), rename, and delete 11-slot Rig Banks.
+- [x] Add unit and widget tests in `test/services/diagnostic_logger_test.dart`, `test/services/rig_bank_service_test.dart`, and `test/ui/about_dialog_test.dart`.
+
+## Milestone 3B: Android SAF USB OTG & Automated Release Builds *(Planned)*
 - [ ] Implement Android Storage Access Framework (SAF) transport for USB OTG drives.
 - [ ] Set up GitHub Actions CI/CD release workflows for Linux (AppImage / `.deb`), Windows, and Android (APK).

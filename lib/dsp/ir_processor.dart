@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import '../services/diagnostic_logger.dart';
 import 'resampler.dart';
 import 'wav_codec.dart';
 
@@ -115,19 +116,26 @@ class IrProcessor {
     this.decoder = const WavDecoder(),
     this.resampler = const WindowedSincResampler(),
     this.encoder = const WavEncoder(),
+    this.logger,
   });
 
   final WavDecoder decoder;
   final WindowedSincResampler resampler;
   final WavEncoder encoder;
+  final DiagnosticLogger? logger;
 
   /// Processes raw input WAV bytes and returns the encoded 24-bit mono WAV
   /// bytes directly.
   Uint8List processWavBytes(
     Uint8List inputWavBytes, {
     IrProcessingOptions options = const IrProcessingOptions(),
+    String? sourceLabel,
   }) {
-    return process(inputWavBytes, options: options).wavBytes;
+    return process(
+      inputWavBytes,
+      options: options,
+      sourceLabel: sourceLabel,
+    ).wavBytes;
   }
 
   /// Processes raw input WAV bytes through the full IR DSP pipeline and returns
@@ -135,50 +143,92 @@ class IrProcessor {
   IrProcessingResult process(
     Uint8List inputWavBytes, {
     IrProcessingOptions options = const IrProcessingOptions(),
+    String? sourceLabel,
   }) {
-    _validateOptions(options);
+    final activeLogger = logger ?? DiagnosticLogger.instance;
+    final labelPrefix =
+        (sourceLabel != null && sourceLabel.isNotEmpty) ? '$sourceLabel: ' : '';
 
-    // 1 & 2. Decode WAV and downmix to mono.
-    final source = decoder.decode(inputWavBytes);
+    try {
+      _validateOptions(options);
 
-    // 3. Resample (bypassed when inputSampleRate == targetSampleRate).
-    final bool wasResampled = source.sampleRate != options.targetSampleRate;
-    final Float64List resampled = resampler.resample(
-      source.samples,
-      inputSampleRate: source.sampleRate,
-      targetSampleRate: options.targetSampleRate,
-    );
+      // 1 & 2. Decode WAV and downmix to mono.
+      final source = decoder.decode(inputWavBytes);
 
-    // 4. Truncate or zero-pad to targetLengthSamples.
-    final bool wasTruncated = resampled.length > options.targetLengthSamples;
-    final Float64List sized = _truncateOrPad(
-      resampled,
-      options.targetLengthSamples,
-    );
+      // 3. Resample (bypassed when inputSampleRate == targetSampleRate).
+      final bool wasResampled = source.sampleRate != options.targetSampleRate;
+      final Float64List resampled = resampler.resample(
+        source.samples,
+        inputSampleRate: source.sampleRate,
+        targetSampleRate: options.targetSampleRate,
+      );
 
-    // 5. Apply raised-cosine fade-out taper only when truncated.
-    if (wasTruncated && options.fadeOutSamples > 0) {
-      _applyCosineFadeOut(sized, options.fadeOutSamples);
+      // 4. Truncate or zero-pad to targetLengthSamples.
+      final bool wasTruncated = resampled.length > options.targetLengthSamples;
+      final Float64List sized = _truncateOrPad(
+        resampled,
+        options.targetLengthSamples,
+      );
+
+      // 5. Apply raised-cosine fade-out taper only when truncated.
+      final bool fadeApplied = wasTruncated && options.fadeOutSamples > 0;
+      if (fadeApplied) {
+        _applyCosineFadeOut(sized, options.fadeOutSamples);
+      }
+
+      // 6. Normalize volume (with mandatory peak-clip safety on RMS mode).
+      final normResult = _normalize(sized, options);
+
+      // 7. Encode to 24-bit mono WAV.
+      final Uint8List wavBytes = encoder.encode(
+        sized,
+        sampleRate: options.targetSampleRate,
+      );
+
+      final gainDb = normResult.appliedGainLinear > 0
+          ? 20.0 * (math.log(normResult.appliedGainLinear) / math.ln10)
+          : double.negativeInfinity;
+      final gainText = gainDb.isFinite
+          ? '${gainDb >= 0 ? '+' : ''}${gainDb.toStringAsFixed(2)} dB'
+          : '-inf dB';
+      final normDesc = switch (options.normalizationMode) {
+        NormalizationMode.none => 'norm=off',
+        NormalizationMode.peak =>
+          'norm=peak(${options.targetPeakDbFs.toStringAsFixed(1)} dBFS, gain $gainText)',
+        NormalizationMode.rms =>
+          'norm=rms(${options.targetRmsDbFs.toStringAsFixed(1)} dBFS, '
+              'ceiling ${options.targetPeakDbFs.toStringAsFixed(1)} dBFS, '
+              'gain $gainText${normResult.peakLimiterEngaged ? ', peak-limited' : ''})',
+      };
+
+      activeLogger.info(
+        LogCategory.dsp,
+        '${labelPrefix}Converted '
+        '${source.sampleRate} Hz/${source.originalBitDepth}-bit/${source.originalChannels}ch '
+        '(${source.sampleCount} smp) -> '
+        '${options.targetSampleRate} Hz/24-bit/1ch '
+        '(${options.targetLengthSamples} smp, ${wavBytes.length} B) '
+        '[${wasResampled ? 'resampled' : 'native-rate'}, '
+        '${wasTruncated ? 'truncated${fadeApplied ? '+fade(${options.fadeOutSamples})' : ''}' : 'padded/exact'}, '
+        '$normDesc]',
+      );
+
+      return IrProcessingResult(
+        wavBytes: wavBytes,
+        processedSamples: sized,
+        sourceAudio: source,
+        wasResampled: wasResampled,
+        wasTruncated: wasTruncated,
+        peakLimiterEngaged: normResult.peakLimiterEngaged,
+        appliedGainLinear: normResult.appliedGainLinear,
+      );
+    } catch (e) {
+      activeLogger.error(
+        LogCategory.dsp,
+        '${labelPrefix}DSP conversion failed: $e',
+      );
+      rethrow;
     }
-
-    // 6. Normalize volume (with mandatory peak-clip safety on RMS mode).
-    final normResult = _normalize(sized, options);
-
-    // 7. Encode to 24-bit mono WAV.
-    final Uint8List wavBytes = encoder.encode(
-      sized,
-      sampleRate: options.targetSampleRate,
-    );
-
-    return IrProcessingResult(
-      wavBytes: wavBytes,
-      processedSamples: sized,
-      sourceAudio: source,
-      wasResampled: wasResampled,
-      wasTruncated: wasTruncated,
-      peakLimiterEngaged: normResult.peakLimiterEngaged,
-      appliedGainLinear: normResult.appliedGainLinear,
-    );
   }
 
   static void _validateOptions(IrProcessingOptions options) {

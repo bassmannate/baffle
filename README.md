@@ -11,10 +11,11 @@ Baffle is a cross-platform Flutter desktop and mobile application for converting
 
 Baffle is built with **strictly zero external pub dependencies** — only the Flutter SDK and `flutter_test` are used. No external audio packages, FFI bindings, or native audio binaries are required.
 
+- `lib/core/` — Single-source-of-truth application metadata (`AppInfo`: name, version, app ID, repository URL, and Android platform channel).
 - `lib/dsp/` — Pure-Dart WAV parser (16-bit PCM, 24-bit PCM, 32-bit IEEE float, `WAVE_FORMAT_EXTENSIBLE`), stereo-to-mono downmixer, windowed-sinc resampler, truncation with optional cosine tail fade-out, Peak/RMS normalizer with peak-clip safety, and 24-bit mono 44.1 kHz WAV encoder.
 - `lib/models/` — `DeviceProfile` (`Sonicake SonicIR`, `M-Vave IR Box`) and `IrSlot` / `SlotEntry` state + FAT32/exFAT filename sanitization and leading prefix stripping.
-- `lib/services/` — Pure-Dart `UsbDriveService` for Linux/Windows USB volume detection, zero-dependency `Process.run` native file/folder pickers (`zenity`/`kdialog`/PowerShell) with manual path fallback, drive scanning, `_baffle_backup/` archiving, collision-free slot swapping, `FILELIST` removal, and byte-size verification.
-- `lib/ui/` — Dark-mode Material 3 SonicIR 11-slot manager, batch DSP control bar, reorderable slot list, inline rename dialog, drive warnings, and post-sync confirmation.
+- `lib/services/` — Pure-Dart `UsbDriveService` (Linux/Windows/Android volume detection, zero-dependency `Process.run` file/folder pickers, safe `_baffle_backup/` sync, `FILELIST` removal, byte verification), bounded ring-buffer `DiagnosticLogger`, cross-platform `PlatformPaths` (with lightweight Android `MethodChannel`), and portable `RigBankService` local preset storage.
+- `lib/ui/` — Dark-mode Material 3 SonicIR 11-slot manager, batch DSP control bar, reorderable slot list, inline rename dialog, Rig Banks preset manager dialog, About & Tester Diagnostics dialog, drive warnings, and post-sync confirmation.
 
 See [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) for architecture rules and [SPEC.md](SPEC.md) for detailed format and device specifications.
 
@@ -29,6 +30,10 @@ See [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) for architecture rules and [SPEC.md
    - Reordered/renamed pedal files are moved via two-phase temp staging to prevent collisions.
    - `FILELIST` (case-insensitive) is removed from the drive root so the SonicIR rebuilds its index on reboot, and all written slot files are verified to equal `3,116` bytes.
    - Safely eject/unmount the USB drive before disconnecting or restarting the pedal.
+
+5. **Local Rig Banks & Tester Diagnostics**:
+   - Open **Rig Banks** from the top bar to save any 11-slot arrangement (with notes and self-contained copied `slot_01.wav`–`slot_11.wav` files) to your local library (`$XDG_DATA_HOME/baffle/banks` or `$HOME/.local/share/baffle/banks` on Linux, `%APPDATA%\baffle\banks` on Windows, and app files dir on Android). Reload, rename, delete, or **Load & Sync** directly through the safe backup + `FILELIST` pipeline.
+   - Open **About & Diagnostics** (`i` icon in the top bar) to inspect environment details, supported hardware specs, live ring-buffer diagnostic logs (500-entry cap), copy logs to the clipboard, or export a timestamped `baffle_diagnostics_YYYYMMDD_HHMMSS.log` file.
 
 ## Building & Testing
 
@@ -60,4 +65,4 @@ flutter test
 
 ## Current Status
 
-**Milestone 2 (Complete)**: `DeviceProfile` & `IrSlot` models (`lib/models/`), pure-Dart desktop USB mass-storage scanner and safe sync service (`lib/services/usb_drive_service.dart`), SonicIR 11-slot manager & batch DSP studio UI (`lib/ui/`), and unit/widget test suites (`test/`) are complete. Up next is **Milestone 3** (Android SAF USB OTG transport and CI/CD release builds). See [STATUS.md](STATUS.md) for the full roadmap.
+**Milestone 3A (Complete)**: Pure-Dart DSP engine (`lib/dsp/`), desktop USB mass-storage scanner & safe sync (`lib/services/usb_drive_service.dart`), SonicIR 11-slot studio UI (`lib/ui/`), bounded ring-buffer `DiagnosticLogger`, About & Tester Diagnostics dialog (`lib/ui/about_dialog.dart`), and portable local **Rig Banks** preset storage (`lib/services/rig_bank_service.dart`, `lib/ui/rig_bank_dialog.dart`) are complete and verified. Up next is **Milestone 3B** (Android SAF USB OTG transport and CI/CD release builds). See [STATUS.md](STATUS.md) for the full roadmap.
