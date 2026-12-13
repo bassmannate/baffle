@@ -1,0 +1,1183 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+
+import '../../dsp/ir_processor.dart';
+import '../../models/device_profile.dart';
+import '../../models/ir_slot.dart';
+import '../../services/usb_drive_service.dart';
+import 'widgets/dsp_control_bar.dart';
+import 'widgets/slot_tile.dart';
+
+/// Main desktop studio workspace for inspecting, configuring, reordering, and
+/// syncing Sonicake SonicIR 11-slot Impulse Response banks.
+class SlotManagerScreen extends StatefulWidget {
+  const SlotManagerScreen({
+    super.key,
+    this.driveService,
+    this.enableDrivePolling = true,
+  });
+
+  final UsbDriveService? driveService;
+  final bool enableDrivePolling;
+
+  @override
+  State<SlotManagerScreen> createState() => _SlotManagerScreenState();
+}
+
+class _SlotManagerScreenState extends State<SlotManagerScreen> {
+  static const Duration _drivePollInterval = Duration(seconds: 2);
+
+  late final UsbDriveService _driveService;
+  late final TextEditingController _pathController;
+  Timer? _drivePollTimer;
+
+  DeviceProfile _selectedProfile = DeviceProfile.defaultProfile;
+  List<DetectedDrive> _detectedDrives = const <DetectedDrive>[];
+  String? _selectedDrivePath;
+
+  late List<IrSlot> _slots;
+  List<String> _displacedRootWavs = const <String>[];
+  List<String> _corruptFiles = const <String>[];
+  List<String> _foundIndexFiles = const <String>[];
+
+  IrProcessingOptions _dspOptions = const IrProcessingOptions();
+  bool _fadeOutEnabled = true;
+  int _fadeOutSamples = 48;
+
+  bool _isDetectingDrives = false;
+  bool _isPollingDrives = false;
+  bool _isScanning = false;
+  bool _isSyncing = false;
+  String? _syncProgressMessage;
+  double? _syncProgressValue;
+  String? _statusBannerMessage;
+  String? _errorBannerMessage;
+  SyncResult? _lastSyncResult;
+
+  bool get _isBusy => _isScanning || _isSyncing;
+
+  @override
+  void initState() {
+    super.initState();
+    _driveService = widget.driveService ?? UsbDriveService();
+    _pathController = TextEditingController();
+    _slots = _createEmptySlots(_selectedProfile.slotCount);
+    _refreshDrives();
+    if (widget.enableDrivePolling) {
+      _drivePollTimer = Timer.periodic(
+        _drivePollInterval,
+        (_) => _refreshDrives(isBackgroundPoll: true),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _drivePollTimer?.cancel();
+    _pathController.dispose();
+    super.dispose();
+  }
+
+  List<IrSlot> _createEmptySlots(int count) {
+    return List<IrSlot>.generate(count, (i) => IrSlot.empty(i + 1));
+  }
+
+  static bool _driveListsEqual(
+    List<DetectedDrive> a,
+    List<DetectedDrive> b,
+  ) {
+    if (a.length != b.length) return false;
+    for (int i = 0; i < a.length; i++) {
+      if (a[i].path != b[i].path ||
+          a[i].label != b[i].label ||
+          a[i].looksLikeSonicIr != b[i].looksLikeSonicIr) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Future<void> _refreshDrives({bool isBackgroundPoll = false}) async {
+    if (_isDetectingDrives || _isPollingDrives || _isBusy) {
+      return;
+    }
+
+    if (isBackgroundPoll) {
+      _isPollingDrives = true;
+    } else {
+      setState(() {
+        _isDetectingDrives = true;
+      });
+    }
+
+    bool shouldAutoScan = false;
+    try {
+      final drives = await _driveService.detectUsbDrives();
+      if (!mounted) return;
+
+      final activeDriveRemoved = _selectedDrivePath != null &&
+          !drives.any((d) => d.path == _selectedDrivePath);
+
+      if (activeDriveRemoved) {
+        final removedPath = _selectedDrivePath!;
+        setState(() {
+          _detectedDrives = drives;
+          _selectedDrivePath = null;
+          if (_pathController.text.trim() == removedPath) {
+            _pathController.clear();
+          }
+          _slots = _createEmptySlots(_selectedProfile.slotCount);
+          _displacedRootWavs = const <String>[];
+          _corruptFiles = const <String>[];
+          _foundIndexFiles = const <String>[];
+          _lastSyncResult = null;
+          _statusBannerMessage =
+              'USB drive disconnected ($removedPath). Connect your SonicIR pedal to auto-detect.';
+        });
+      } else if (drives.isNotEmpty &&
+          _selectedDrivePath == null &&
+          _pathController.text.trim().isEmpty) {
+        final topDrive = drives.first;
+        setState(() {
+          _detectedDrives = drives;
+          _selectedDrivePath = topDrive.path;
+          _pathController.text = topDrive.path;
+          _statusBannerMessage = null;
+          _errorBannerMessage = null;
+        });
+        shouldAutoScan = true;
+      } else if (!_driveListsEqual(_detectedDrives, drives)) {
+        setState(() {
+          _detectedDrives = drives;
+        });
+      }
+    } finally {
+      _isPollingDrives = false;
+      if (!isBackgroundPoll && mounted) {
+        setState(() {
+          _isDetectingDrives = false;
+        });
+      }
+    }
+
+    if (shouldAutoScan && mounted) {
+      await _scanDrive();
+    }
+  }
+
+  Future<void> _browseFolder() async {
+    final initial = _pathController.text.trim();
+    final picked = await _driveService.pickFolder(
+      initialDirectory: initial.isNotEmpty ? initial : null,
+    );
+    if (!mounted || picked == null || picked.isEmpty) {
+      return;
+    }
+    setState(() {
+      _pathController.text = picked;
+      _selectedDrivePath = _detectedDrives.any((d) => d.path == picked)
+          ? picked
+          : null;
+      _errorBannerMessage = null;
+    });
+    await _scanDrive();
+  }
+
+  Future<void> _scanDrive() async {
+    final drivePath = _pathController.text.trim();
+    if (drivePath.isEmpty) {
+      setState(() {
+        _errorBannerMessage =
+            'Select a detected USB drive or enter/browse to a folder path first.';
+      });
+      return;
+    }
+
+    setState(() {
+      _isScanning = true;
+      _statusBannerMessage = null;
+      _errorBannerMessage = null;
+    });
+
+    try {
+      final result = await _driveService.scanDrive(
+        drivePath,
+        profile: _selectedProfile,
+      );
+      if (!mounted) return;
+      setState(() {
+        _slots = result.slots;
+        _displacedRootWavs = result.displacedRootWavs;
+        _corruptFiles = result.corruptFiles;
+        _foundIndexFiles = result.foundIndexFiles;
+      });
+    } on FileSystemException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = 'Could not scan "$drivePath": ${e.message}';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = 'Scan error: $e';
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isScanning = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _assignSingleWav(int slotIndex) async {
+    final files = await _driveService.pickWavFiles(allowMultiple: false);
+    if (!mounted || files.isEmpty) {
+      return;
+    }
+    final filePath = files.first;
+    final cleanName = IrSlot.sanitizeFromFilePath(filePath);
+    setState(() {
+      final current = _slots[slotIndex];
+      _slots[slotIndex] = current.copyWith(
+        displayName: cleanName,
+        sourceFilePath: filePath,
+        status: SlotStatus.pendingConvert,
+        errorMessage: null,
+      );
+      _errorBannerMessage = null;
+    });
+  }
+
+  Future<void> _batchImportWavs() async {
+    final files = await _driveService.pickWavFiles(allowMultiple: true);
+    if (!mounted || files.isEmpty) {
+      return;
+    }
+
+    int assignedCount = 0;
+    int skippedCount = 0;
+    final updated = List<IrSlot>.from(_slots);
+
+    for (final filePath in files) {
+      final emptyIdx = updated.indexWhere((s) => s.isEmpty);
+      if (emptyIdx == -1) {
+        skippedCount++;
+        continue;
+      }
+      final cleanName = IrSlot.sanitizeFromFilePath(filePath);
+      updated[emptyIdx] = updated[emptyIdx].copyWith(
+        displayName: cleanName,
+        sourceFilePath: filePath,
+        status: SlotStatus.pendingConvert,
+        errorMessage: null,
+      );
+      assignedCount++;
+    }
+
+    setState(() {
+      _slots = updated;
+      if (skippedCount > 0) {
+        _errorBannerMessage =
+            'Imported $assignedCount WAV(s). $skippedCount file(s) were skipped because all ${_selectedProfile.slotCount} slots are occupied.';
+      } else {
+        _errorBannerMessage = null;
+      }
+    });
+  }
+
+  void _clearSlot(int slotIndex) {
+    setState(() {
+      final current = _slots[slotIndex];
+      _slots[slotIndex] = current.copyWith(
+        displayName: '',
+        sourceFilePath: null,
+        status: SlotStatus.empty,
+        errorMessage: null,
+        // Preserve existingDriveFileName? Not needed when cleared; syncToDrive
+        // compares root files against active preserved slots and backs up cleared ones.
+        existingDriveFileName: null,
+        existingFileSizeBytes: null,
+      );
+    });
+  }
+
+  void _onReorderItem(int oldIndex, int newIndex) {
+    setState(() {
+      if (oldIndex == newIndex) {
+        return;
+      }
+      final reordered = List<IrSlot>.from(_slots);
+      final moved = reordered.removeAt(oldIndex);
+      reordered.insert(newIndex, moved);
+      _slots = _renumberAndRecomputeStatuses(reordered);
+    });
+  }
+
+  List<IrSlot> _renumberAndRecomputeStatuses(List<IrSlot> list) {
+    final updated = <IrSlot>[];
+    for (int i = 0; i < list.length; i++) {
+      final slotNumber = i + 1;
+      var slot = list[i].copyWith(slotNumber: slotNumber);
+      if (slot.status == SlotStatus.onPedal ||
+          slot.status == SlotStatus.renamed) {
+        final target = slot.targetFileName(_selectedProfile);
+        final nextStatus = (slot.existingDriveFileName != null &&
+                target == slot.existingDriveFileName)
+            ? SlotStatus.onPedal
+            : SlotStatus.renamed;
+        slot = slot.copyWith(status: nextStatus);
+      }
+      updated.add(slot);
+    }
+    return updated;
+  }
+
+  Future<void> _showRenameDialog(int slotIndex) async {
+    final slot = _slots[slotIndex];
+    if (!slot.isActive) return;
+
+    final savedName = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => _RenameSlotDialog(
+        slot: slot,
+        profile: _selectedProfile,
+      ),
+    );
+
+    if (!mounted || savedName == null) {
+      return;
+    }
+
+    final clean = IrSlot.sanitizeDisplayName(
+      savedName,
+      stripLeadingPrefix: false,
+      fallback: slot.displayName.isNotEmpty
+          ? slot.displayName
+          : 'IR_${slot.formattedSlotNumber}',
+    );
+
+    setState(() {
+      var updatedSlot = _slots[slotIndex].copyWith(displayName: clean);
+      if (updatedSlot.status == SlotStatus.onPedal ||
+          updatedSlot.status == SlotStatus.renamed) {
+        final target = updatedSlot.targetFileName(_selectedProfile);
+        updatedSlot = updatedSlot.copyWith(
+          status: (updatedSlot.existingDriveFileName != null &&
+                  target == updatedSlot.existingDriveFileName)
+              ? SlotStatus.onPedal
+              : SlotStatus.renamed,
+        );
+      }
+      _slots[slotIndex] = updatedSlot;
+    });
+  }
+
+  Future<void> _syncToPedal() async {
+    final drivePath = _pathController.text.trim();
+    if (drivePath.isEmpty) {
+      setState(() {
+        _errorBannerMessage =
+            'Select or enter a SonicIR USB drive folder path before syncing.';
+      });
+      return;
+    }
+
+    final effectiveDspOptions = _dspOptions.copyWith(
+      targetSampleRate: _selectedProfile.sampleRate,
+      targetLengthSamples: _selectedProfile.sampleLength,
+      fadeOutSamples: _fadeOutEnabled ? _fadeOutSamples : 0,
+    );
+
+    setState(() {
+      _isSyncing = true;
+      _syncProgressMessage = 'Preparing batch conversion...';
+      _syncProgressValue = 0.05;
+      _errorBannerMessage = null;
+    });
+
+    try {
+      final result = await _driveService.syncToDrive(
+        drivePath: drivePath,
+        slots: _slots,
+        profile: _selectedProfile,
+        dspOptions: effectiveDspOptions,
+        onProgress: (message, progress) {
+          if (!mounted) return;
+          setState(() {
+            _syncProgressMessage = message;
+            _syncProgressValue = progress;
+          });
+        },
+      );
+
+      final refreshedScan = await _driveService.scanDrive(
+        drivePath,
+        profile: _selectedProfile,
+      );
+
+      if (!mounted) return;
+      setState(() {
+        _lastSyncResult = result;
+        _slots = refreshedScan.slots;
+        _displacedRootWavs = refreshedScan.displacedRootWavs;
+        _corruptFiles = refreshedScan.corruptFiles;
+        _foundIndexFiles = refreshedScan.foundIndexFiles;
+        _isSyncing = false;
+        _syncProgressMessage = null;
+        _syncProgressValue = null;
+      });
+
+      await _showPostSyncDialog(result);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isSyncing = false;
+        _syncProgressMessage = null;
+        _syncProgressValue = null;
+        _errorBannerMessage = 'Sync failed: $e';
+      });
+    }
+  }
+
+  Future<void> _showPostSyncDialog(SyncResult result) async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        final theme = Theme.of(dialogContext);
+        final scheme = theme.colorScheme;
+        return AlertDialog(
+          key: const ValueKey<String>('post_sync_dialog'),
+          icon: Icon(
+            Icons.check_circle_outline,
+            color: const Color(0xFF4ADE80),
+            size: 36,
+          ),
+          title: const Text('SonicIR Sync Complete'),
+          content: SizedBox(
+            width: 440,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                _SummaryRow(
+                  label: 'Synced active slots',
+                  value:
+                      '${result.syncedSlotCount} (${result.convertedCount} converted, ${result.renamedCount} renamed)',
+                ),
+                _SummaryRow(
+                  label: 'Verified WAV format',
+                  value: result.allVerified
+                      ? '${_selectedProfile.expectedWavByteSize} B (44.1 kHz / 24-bit mono)'
+                      : 'Check warnings',
+                ),
+                _SummaryRow(
+                  label: 'Backed-up files',
+                  value: result.backedUpFileCount > 0
+                      ? '${result.backedUpFileCount} archived to _baffle_backup/'
+                      : '0 (none needed)',
+                ),
+                _SummaryRow(
+                  label: 'Pedal index cache',
+                  value: result.indexFileDeleted
+                      ? 'Deleted ${result.deletedIndexFiles.join(', ')} (pedal will re-index)'
+                      : 'No FILELIST present (clean)',
+                ),
+                if (result.backupDirectoryPath != null) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Text(
+                    'Backup path: ${result.backupDirectoryPath}',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: scheme.primary.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: scheme.primary.withValues(alpha: 0.4),
+                    ),
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      Icon(Icons.usb_off, color: scheme.primary, size: 20),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Safely eject / unmount the USB drive in your OS before unplugging or restarting the Sonicake SonicIR.',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurface,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: <Widget>[
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Done'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final hasDriveWarnings =
+        _displacedRootWavs.isNotEmpty || _corruptFiles.isNotEmpty;
+
+    return Scaffold(
+      backgroundColor: const Color(0xFF0F1117),
+      body: Column(
+        children: <Widget>[
+          _buildTopHeader(theme, scheme),
+          DspControlBar(
+            options: _dspOptions,
+            fadeOutEnabled: _fadeOutEnabled,
+            fadeOutSamples: _fadeOutSamples,
+            isBusy: _isBusy,
+            onOptionsChanged: (next) => setState(() => _dspOptions = next),
+            onFadeOutEnabledChanged: (enabled) =>
+                setState(() => _fadeOutEnabled = enabled),
+            onFadeOutSamplesChanged: (samples) =>
+                setState(() => _fadeOutSamples = samples),
+            onBatchImport: _batchImportWavs,
+          ),
+          if (_isSyncing && _syncProgressValue != null)
+            LinearProgressIndicator(
+              value: _syncProgressValue,
+              minHeight: 3,
+            )
+          else if (_isScanning)
+            const LinearProgressIndicator(minHeight: 3),
+
+          if (_isSyncing && _syncProgressMessage != null)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              color: scheme.primary.withValues(alpha: 0.12),
+              child: Text(
+                _syncProgressMessage!,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.primary,
+                ),
+              ),
+            ),
+
+          if (_statusBannerMessage != null)
+            _buildAlertBanner(
+              key: const ValueKey<String>('status_banner'),
+              icon: Icons.usb_off,
+              color: scheme.secondary,
+              title: _statusBannerMessage!,
+              onDismiss: () => setState(() => _statusBannerMessage = null),
+            ),
+
+          if (_errorBannerMessage != null)
+            _buildAlertBanner(
+              key: const ValueKey<String>('error_banner'),
+              icon: Icons.error_outline,
+              color: scheme.error,
+              title: _errorBannerMessage!,
+              onDismiss: () => setState(() => _errorBannerMessage = null),
+            ),
+
+          if (hasDriveWarnings) _buildDriveWarningBanner(theme, scheme),
+
+          if (_lastSyncResult != null) _buildPostSyncBanner(theme, scheme),
+
+          // Slot list header bar
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.fromLTRB(18, 10, 18, 4),
+            child: Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    Text(
+                      'DIAL SLOTS (01–${_selectedProfile.slotCount.toString().padLeft(2, '0')})',
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        letterSpacing: 0.8,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (_foundIndexFiles.isNotEmpty)
+                      Text(
+                        'Index cache detected: ${_foundIndexFiles.join(', ')} (auto-cleared on sync)',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
+                ),
+                Text(
+                  'Drag handle to reorder · Click name to edit',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          Expanded(
+            child: ReorderableListView.builder(
+              key: const ValueKey<String>('slots_reorderable_list'),
+              padding: const EdgeInsets.only(top: 4, bottom: 16),
+              buildDefaultDragHandles: false,
+              itemCount: _slots.length,
+              onReorderItem: _onReorderItem,
+              itemBuilder: (context, index) {
+                final slot = _slots[index];
+                return SlotTile(
+                  key: ValueKey<String>('slot_row_${slot.slotNumber}'),
+                  index: index,
+                  slot: slot,
+                  profile: _selectedProfile,
+                  isBusy: _isBusy,
+                  onAssignWav: () => _assignSingleWav(index),
+                  onRename: () => _showRenameDialog(index),
+                  onClear: () => _clearSlot(index),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTopHeader(ThemeData theme, ColorScheme scheme) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        color: const Color(0xFF14171F),
+        border: Border(
+          bottom: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.35)),
+        ),
+      ),
+      child: Wrap(
+        spacing: 12,
+        runSpacing: 10,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        alignment: WrapAlignment.spaceBetween,
+        children: <Widget>[
+          // Brand + Device Selector
+          Wrap(
+            spacing: 14,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Container(
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(
+                      color: scheme.primary.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Icon(
+                      Icons.graphic_eq,
+                      color: scheme.primary,
+                      size: 20,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        'Baffle',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      Text(
+                        '${_selectedProfile.sampleRate ~/ 1000 == 44 ? '44.1' : _selectedProfile.sampleRate / 1000} kHz · ${_selectedProfile.bitDepth}-bit Mono · ${_selectedProfile.sampleLength} smp',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+
+              // Hardware Device Profile Dropdown
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1D222D),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: scheme.outlineVariant.withValues(alpha: 0.4),
+                  ),
+                ),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<DeviceProfile>(
+                    key: const ValueKey<String>('device_profile_dropdown'),
+                    value: _selectedProfile,
+                    isDense: true,
+                    items: DeviceProfile.allProfiles.map((profile) {
+                      return DropdownMenuItem<DeviceProfile>(
+                        value: profile,
+                        enabled: !profile.comingSoon,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Text(
+                              profile.name,
+                              style: TextStyle(
+                                color: profile.comingSoon
+                                    ? scheme.onSurfaceVariant
+                                    : scheme.onSurface,
+                              ),
+                            ),
+                            if (profile.comingSoon) ...<Widget>[
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: scheme.surfaceContainerHighest,
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  'Coming Soon',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                    fontSize: 10,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      );
+                    }).toList(),
+                    onChanged: _isBusy
+                        ? null
+                        : (profile) {
+                            if (profile != null && !profile.comingSoon) {
+                              setState(() {
+                                _selectedProfile = profile;
+                              });
+                            }
+                          },
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+          // USB Drive Selector + Manual Path + Browse + Scan + Sync
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              // Detected USB drives dropdown
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1D222D),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: scheme.outlineVariant.withValues(alpha: 0.4),
+                  ),
+                ),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    key: const ValueKey<String>('detected_drives_dropdown'),
+                    value: _selectedDrivePath,
+                    isDense: true,
+                    hint: Text(
+                      _isDetectingDrives
+                          ? 'Detecting USB...'
+                          : _detectedDrives.isEmpty
+                              ? 'No USB drives detected'
+                              : 'Select USB drive',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                    items: _detectedDrives.map((drive) {
+                      return DropdownMenuItem<String>(
+                        value: drive.path,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(
+                              Icons.usb,
+                              size: 16,
+                              color: drive.looksLikeSonicIr
+                                  ? scheme.primary
+                                  : scheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              drive.looksLikeSonicIr
+                                  ? '${drive.label} [SonicIR]'
+                                  : drive.label,
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          ],
+                        ),
+                      );
+                    }).toList(),
+                    onChanged: _isBusy
+                        ? null
+                        : (path) {
+                            if (path == null) return;
+                            setState(() {
+                              _selectedDrivePath = path;
+                              _pathController.text = path;
+                            });
+                            _scanDrive();
+                          },
+                  ),
+                ),
+              ),
+
+              IconButton(
+                key: const ValueKey<String>('refresh_drives_button'),
+                tooltip: 'Refresh Drives',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints.tightFor(
+                  width: 34,
+                  height: 34,
+                ),
+                padding: EdgeInsets.zero,
+                onPressed: (_isBusy || _isDetectingDrives)
+                    ? null
+                    : () => _refreshDrives(),
+                icon: const Icon(Icons.refresh, size: 18),
+              ),
+
+              // Manual path field
+              SizedBox(
+                width: 220,
+                child: TextField(
+                  key: const ValueKey<String>('drive_path_textfield'),
+                  controller: _pathController,
+                  enabled: !_isBusy,
+                  style: theme.textTheme.bodySmall,
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    hintText: 'Pedal USB drive path...',
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 9,
+                    ),
+                    border: OutlineInputBorder(),
+                  ),
+                  onSubmitted: (_) => _scanDrive(),
+                ),
+              ),
+
+              OutlinedButton.icon(
+                key: const ValueKey<String>('browse_folder_button'),
+                onPressed: _isBusy ? null : _browseFolder,
+                icon: const Icon(Icons.folder_open, size: 17),
+                label: const Text('Browse Folder'),
+              ),
+
+              OutlinedButton.icon(
+                key: const ValueKey<String>('scan_drive_button'),
+                onPressed: _isBusy ? null : _scanDrive,
+                icon: const Icon(Icons.search, size: 17),
+                label: const Text('Scan Drive'),
+              ),
+
+              FilledButton.icon(
+                key: const ValueKey<String>('sync_to_pedal_button'),
+                onPressed: _isBusy ? null : _syncToPedal,
+                icon: const Icon(Icons.sync, size: 18),
+                label: const Text('Sync to Pedal'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDriveWarningBanner(ThemeData theme, ColorScheme scheme) {
+    final parts = <String>[];
+    if (_displacedRootWavs.isNotEmpty) {
+      parts.add(
+        '${_displacedRootWavs.length} unprefixed/extra root WAV(s): ${_displacedRootWavs.join(', ')}',
+      );
+    }
+    if (_corruptFiles.isNotEmpty) {
+      parts.add(
+        '${_corruptFiles.length} corrupt/0-byte WAV(s): ${_corruptFiles.join(', ')}',
+      );
+    }
+
+    return Container(
+      key: const ValueKey<String>('drive_warning_banner'),
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0x26F59E0B),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0x80F59E0B)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const Icon(
+            Icons.warning_amber_rounded,
+            color: Color(0xFFFBBF24),
+            size: 20,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '${parts.join(' · ')}. These files will be safely archived to _baffle_backup/ on sync so dial slots 01–${_selectedProfile.slotCount} stay aligned.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: const Color(0xFFFDE68A),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPostSyncBanner(ThemeData theme, ColorScheme scheme) {
+    final result = _lastSyncResult!;
+    return Container(
+      key: const ValueKey<String>('post_sync_banner'),
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+      decoration: BoxDecoration(
+        color: const Color(0x1F22C55E),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0x6622C55E)),
+      ),
+      child: Row(
+        children: <Widget>[
+          const Icon(
+            Icons.check_circle_outline,
+            color: Color(0xFF4ADE80),
+            size: 19,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              'Synced ${result.syncedSlotCount} slot(s) · '
+              'Backed up ${result.backedUpFileCount} file(s) · '
+              '${result.indexFileDeleted ? 'Deleted ${result.deletedIndexFiles.join(', ')}' : 'No FILELIST present'} · '
+              'Safely eject USB drive before restarting your SonicIR.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: const Color(0xFFBBF7D0),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Dismiss',
+            onPressed: () => setState(() => _lastSyncResult = null),
+            icon: const Icon(Icons.close, size: 17, color: Color(0xFFBBF7D0)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAlertBanner({
+    required Key key,
+    required IconData icon,
+    required Color color,
+    required String title,
+    required VoidCallback onDismiss,
+  }) {
+    return Container(
+      key: key,
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: color.withValues(alpha: 0.5)),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(icon, color: color, size: 19),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              title,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: color,
+                  ),
+            ),
+          ),
+          IconButton(
+            onPressed: onDismiss,
+            icon: Icon(Icons.close, size: 17, color: color),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SummaryRow extends StatelessWidget {
+  const _SummaryRow({
+    required this.label,
+    required this.value,
+  });
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          SizedBox(
+            width: 140,
+            child: Text(
+              label,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _RenameSlotDialog extends StatefulWidget {
+  const _RenameSlotDialog({
+    required this.slot,
+    required this.profile,
+  });
+
+  final IrSlot slot;
+  final DeviceProfile profile;
+
+  @override
+  State<_RenameSlotDialog> createState() => _RenameSlotDialogState();
+}
+
+class _RenameSlotDialogState extends State<_RenameSlotDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.slot.displayName);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sanitizedPreview = IrSlot.sanitizeDisplayName(
+      _controller.text,
+      stripLeadingPrefix: false,
+      fallback: 'IR_${widget.slot.formattedSlotNumber}',
+    );
+    final targetPreview = widget.profile.formatTargetFileName(
+      widget.slot.slotNumber,
+      sanitizedPreview,
+    );
+
+    return AlertDialog(
+      title: Text('Rename Slot ${widget.slot.formattedSlotNumber}'),
+      content: SizedBox(
+        width: 400,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            TextField(
+              key: const ValueKey<String>('rename_dialog_textfield'),
+              controller: _controller,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'Clean IR Name',
+                helperText:
+                    r'Illegal FAT32 chars (\ / : * ? " < > |) are stripped.',
+                border: OutlineInputBorder(),
+              ),
+              onChanged: (_) => setState(() {}),
+              onSubmitted: (_) => Navigator.of(context).pop(_controller.text),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'Output filename: $targetPreview',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.primary,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const ValueKey<String>('rename_dialog_save'),
+          onPressed: () => Navigator.of(context).pop(_controller.text),
+          child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
