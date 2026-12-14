@@ -24,6 +24,13 @@
 - [x] Build the Rig Banks manager dialog (`lib/ui/rig_bank_dialog.dart`) integrated into the top header to save, load, load & sync (via the safe `_baffle_backup/` + `FILELIST` pipeline), rename, and delete 11-slot Rig Banks.
 - [x] Add unit and widget tests in `test/services/diagnostic_logger_test.dart`, `test/services/rig_bank_service_test.dart`, and `test/ui/about_dialog_test.dart`.
 
-## Milestone 3B: Android SAF USB OTG & Automated Release Builds *(Planned)*
-- [ ] Implement Android Storage Access Framework (SAF) transport for USB OTG drives.
+## Milestone 3B: Android SAF USB OTG Transport *(Complete — Milestone 3 Complete)*
+- [x] Implement zero-dependency native Android Storage Access Framework (SAF) & audio document picker bridge (`android/app/src/main/kotlin/io/github/bassmannate/baffle/SafUsbBridge.kt`, wired into `MainActivity.kt` on `MethodChannel('io.github.bassmannate.baffle/platform')`) exposing atomic SAF primitives: `pickSafTreeDirectory`, `getSavedSafTreeDirectory`, `clearSavedSafTreeDirectory`, `listSafTreeChildren`, `readSafDocumentBytes`, `writeSafDocumentBytes`, `deleteSafDocument`, `archiveSafDocumentToBackup`, and `pickAudioWavFiles` (copying selected `content://` audio streams into `cacheDir/imported_irs/`).
+- [x] Implement typed Dart SAF abstraction (`lib/services/saf_bridge.dart`: `SafBridge`, `MethodChannelSafBridge`, `SafTreeInfo`, `SafDocumentEntry`, `SafException`) enabling deterministic in-memory fake injection for tests without Android hardware.
+- [x] Integrate Android SAF transport into `UsbDriveService` (`lib/services/usb_drive_service.dart`) and `RigBankService` (`lib/services/rig_bank_service.dart`): prioritize persisted connected SAF SonicIR volumes in Android drive discovery, reuse the exact desktop 11-slot parsing, 0-byte/corrupt WAV detection, `_baffle_backup/` archiving, collision-free slot reordering, 3,116-byte WAV verification, and `FILELIST`/`FILELIST.*` removal rules over SAF, and log SAF lifecycle/sync events to `DiagnosticLogger` (`USB` and `SYNC`).
+- [x] Add compact Android USB-OTG SAF drive controls (**Select SonicIR USB Drive (SAF)** / **Change Drive** / **Disconnect SAF** with live volume name and connection badge) and Android SAF WAV picker integration to `SlotManagerScreen` (`lib/ui/slot_manager_screen.dart`).
+- [x] Add unit and widget tests (`test/services/saf_bridge_sync_test.dart`, `test/ui/slot_manager_test.dart`) verified with `flutter analyze` (0 issues), `flutter test` (54 passing), and `./gradlew compileDebugKotlin`.
+
+## Milestone 4: Automated Release Builds & Future Hardware Targets *(Planned)*
 - [ ] Set up GitHub Actions CI/CD release workflows for Linux (AppImage / `.deb`), Windows, and Android (APK).
+- [ ] Implement M-Vave IR Box MIDI/BLE transport and per-slot EQ / HPF / LPF controls.

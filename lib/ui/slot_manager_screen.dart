@@ -9,6 +9,7 @@ import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
 import '../services/diagnostic_logger.dart';
 import '../services/rig_bank_service.dart';
+import '../services/saf_bridge.dart';
 import '../services/usb_drive_service.dart';
 import 'about_dialog.dart';
 import 'rig_bank_dialog.dart';
@@ -25,6 +26,7 @@ class SlotManagerScreen extends StatefulWidget {
     this.logger,
     this.logExportDirectoryOverride,
     this.enableDrivePolling = true,
+    this.isAndroidOverride,
   });
 
   final UsbDriveService? driveService;
@@ -32,6 +34,7 @@ class SlotManagerScreen extends StatefulWidget {
   final DiagnosticLogger? logger;
   final Directory? logExportDirectoryOverride;
   final bool enableDrivePolling;
+  final bool? isAndroidOverride;
 
   @override
   State<SlotManagerScreen> createState() => _SlotManagerScreenState();
@@ -49,6 +52,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   DeviceProfile _selectedProfile = DeviceProfile.defaultProfile;
   List<DetectedDrive> _detectedDrives = const <DetectedDrive>[];
   String? _selectedDrivePath;
+  SafTreeInfo? _savedSafTree;
+  int _driveStateEpoch = 0;
 
   late List<IrSlot> _slots;
   List<String> _displacedRootWavs = const <String>[];
@@ -71,13 +76,22 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
 
   bool get _isBusy => _isScanning || _isSyncing;
 
+  bool get _isAndroid => widget.isAndroidOverride ?? _driveService.isAndroid;
+
   @override
   void initState() {
     super.initState();
     _logger = widget.logger ?? DiagnosticLogger.instance;
-    _driveService = widget.driveService ?? UsbDriveService(logger: _logger);
-    _rigBankService =
-        widget.rigBankService ?? RigBankService(logger: _logger);
+    _driveService = widget.driveService ??
+        UsbDriveService(
+          logger: _logger,
+          isAndroidOverride: widget.isAndroidOverride,
+        );
+    _rigBankService = widget.rigBankService ??
+        RigBankService(
+          logger: _logger,
+          safBridge: _driveService.safBridge,
+        );
     _pathController = TextEditingController();
     _slots = _createEmptySlots(_selectedProfile.slotCount);
     _logger.info(
@@ -113,7 +127,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     for (int i = 0; i < a.length; i++) {
       if (a[i].path != b[i].path ||
           a[i].label != b[i].label ||
-          a[i].looksLikeSonicIr != b[i].looksLikeSonicIr) {
+          a[i].looksLikeSonicIr != b[i].looksLikeSonicIr ||
+          a[i].isSaf != b[i].isSaf) {
         return false;
       }
     }
@@ -134,10 +149,14 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     }
 
     bool shouldAutoScan = false;
+    final epoch = _driveStateEpoch;
     try {
       final previousDrives = _detectedDrives;
+      final savedSaf =
+          _isAndroid ? await _driveService.getSavedSafTree() : null;
       final drives = await _driveService.detectUsbDrives();
-      if (!mounted) return;
+      if (!mounted || epoch != _driveStateEpoch) return;
+      final safChanged = _savedSafTree != savedSaf;
 
       // Log only actual USB mount/unmount state transitions — never routine
       // unchanged 2-second poll ticks.
@@ -172,6 +191,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         );
         setState(() {
           _detectedDrives = drives;
+          _savedSafTree = savedSaf;
           _selectedDrivePath = null;
           if (_pathController.text.trim() == removedPath) {
             _pathController.clear();
@@ -190,15 +210,17 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         final topDrive = drives.first;
         setState(() {
           _detectedDrives = drives;
+          _savedSafTree = savedSaf;
           _selectedDrivePath = topDrive.path;
           _pathController.text = topDrive.path;
           _statusBannerMessage = null;
           _errorBannerMessage = null;
         });
         shouldAutoScan = true;
-      } else if (!_driveListsEqual(_detectedDrives, drives)) {
+      } else if (!_driveListsEqual(_detectedDrives, drives) || safChanged) {
         setState(() {
           _detectedDrives = drives;
+          _savedSafTree = savedSaf;
         });
       }
     } catch (e) {
@@ -212,12 +234,16 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       }
     }
 
-    if (shouldAutoScan && mounted) {
+    if (shouldAutoScan && mounted && epoch == _driveStateEpoch) {
       await _scanDrive();
     }
   }
 
   Future<void> _browseFolder() async {
+    if (_isAndroid) {
+      await _pickSafDrive();
+      return;
+    }
     final initial = _pathController.text.trim();
     final picked = await _driveService.pickFolder(
       initialDirectory: initial.isNotEmpty ? initial : null,
@@ -225,6 +251,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     if (!mounted || picked == null || picked.isEmpty) {
       return;
     }
+    _driveStateEpoch++;
     _logger.info(LogCategory.usb, 'Selected drive folder manually: "$picked"');
     setState(() {
       _pathController.text = picked;
@@ -234,6 +261,77 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       _errorBannerMessage = null;
     });
     await _scanDrive();
+  }
+
+  Future<void> _pickSafDrive() async {
+    try {
+      final picked = await _driveService.pickSafDrive();
+      if (!mounted || picked == null) {
+        return;
+      }
+      _driveStateEpoch++;
+      final safDrive = DetectedDrive(
+        path: picked.uri,
+        label: '${picked.displayName} (SAF)',
+        looksLikeSonicIr: true,
+        isSaf: true,
+      );
+      final updatedDrives = UsbDriveService.sortDetectedDrives(<DetectedDrive>[
+        safDrive,
+        ..._detectedDrives.where((d) => !d.isSaf && d.path != picked.uri),
+      ]);
+      setState(() {
+        _savedSafTree = picked;
+        _detectedDrives = updatedDrives;
+        _selectedDrivePath = picked.uri;
+        _pathController.text = picked.uri;
+        _statusBannerMessage = null;
+        _errorBannerMessage = null;
+      });
+      await _scanDrive();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = 'Failed to select SAF USB drive: $e';
+      });
+    }
+  }
+
+  Future<void> _disconnectSafDrive() async {
+    final previousUri = _savedSafTree?.uri;
+    try {
+      await _driveService.clearSavedSafDrive();
+      if (!mounted) {
+        return;
+      }
+      _driveStateEpoch++;
+      final wasActiveSaf = previousUri != null &&
+          (_selectedDrivePath == previousUri ||
+              _pathController.text.trim() == previousUri);
+      setState(() {
+        _savedSafTree = null;
+        _detectedDrives = _detectedDrives
+            .where((d) => !d.isSaf && d.path != previousUri)
+            .toList();
+        if (wasActiveSaf) {
+          _selectedDrivePath = null;
+          _pathController.clear();
+          _slots = _createEmptySlots(_selectedProfile.slotCount);
+          _displacedRootWavs = const <String>[];
+          _corruptFiles = const <String>[];
+          _foundIndexFiles = const <String>[];
+          _lastSyncResult = null;
+          _statusBannerMessage =
+              'Disconnected SAF USB drive. Select your SonicIR USB drive to reconnect.';
+        }
+        _errorBannerMessage = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = 'Failed to disconnect SAF USB drive: $e';
+      });
+    }
   }
 
   Future<void> _scanDrive() async {
@@ -285,7 +383,19 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   }
 
   Future<void> _assignSingleWav(int slotIndex) async {
-    final files = await _driveService.pickWavFiles(allowMultiple: false);
+    final List<String> files;
+    try {
+      files = await _driveService.pickWavFiles(
+        allowMultiple: false,
+        useAndroidSaf: _isAndroid,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = 'Could not pick WAV file: $e';
+      });
+      return;
+    }
     if (!mounted || files.isEmpty) {
       return;
     }
@@ -309,7 +419,19 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   }
 
   Future<void> _batchImportWavs() async {
-    final files = await _driveService.pickWavFiles(allowMultiple: true);
+    final List<String> files;
+    try {
+      files = await _driveService.pickWavFiles(
+        allowMultiple: true,
+        useAndroidSaf: _isAndroid,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = 'Could not import WAV files: $e';
+      });
+      return;
+    }
     if (!mounted || files.isEmpty) {
       return;
     }
@@ -675,6 +797,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       body: Column(
         children: <Widget>[
           _buildTopHeader(theme, scheme),
+          if (_isAndroid) _buildAndroidSafControlBar(theme, scheme),
           DspControlBar(
             options: _dspOptions,
             fadeOutEnabled: _fadeOutEnabled,
@@ -986,6 +1109,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                         ? null
                         : (path) {
                             if (path == null) return;
+                            _driveStateEpoch++;
                             setState(() {
                               _selectedDrivePath = path;
                               _pathController.text = path;
@@ -1072,6 +1196,116 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                 onPressed: _openAboutDialog,
                 icon: const Icon(Icons.info_outline, size: 20),
               ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAndroidSafControlBar(ThemeData theme, ColorScheme scheme) {
+    final saf = _savedSafTree;
+    final isPaired = saf != null;
+    final isConnected = saf?.connected ?? false;
+    final statusColor = isConnected
+        ? const Color(0xFF4ADE80)
+        : const Color(0xFFFBBF24);
+
+    return Container(
+      key: const ValueKey<String>('android_saf_control_bar'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF161B26),
+        border: Border(
+          bottom: BorderSide(
+            color: scheme.outlineVariant.withValues(alpha: 0.35),
+          ),
+        ),
+      ),
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        alignment: WrapAlignment.spaceBetween,
+        children: <Widget>[
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              Icon(
+                isPaired && !isConnected ? Icons.usb_off : Icons.usb,
+                size: 18,
+                color: isPaired ? statusColor : scheme.primary,
+              ),
+              Text(
+                isPaired ? saf.displayName : 'Android USB-OTG (SAF)',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  color: scheme.onSurface,
+                ),
+              ),
+              if (isPaired)
+                Container(
+                  key: const ValueKey<String>('saf_connection_status_badge'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: statusColor.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: statusColor.withValues(alpha: 0.5),
+                    ),
+                  ),
+                  child: Text(
+                    isConnected ? 'Connected' : 'Disconnected',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: statusColor,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                )
+              else
+                Text(
+                  'Grant folder access to your SonicIR USB drive',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+            ],
+          ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              if (!isPaired)
+                FilledButton.tonalIcon(
+                  key: const ValueKey<String>('saf_select_drive_button'),
+                  onPressed: _isBusy ? null : _pickSafDrive,
+                  icon: const Icon(Icons.usb, size: 17),
+                  label: const Text('Select SonicIR USB Drive (SAF)'),
+                )
+              else ...<Widget>[
+                OutlinedButton.icon(
+                  key: const ValueKey<String>('saf_change_drive_button'),
+                  onPressed: _isBusy ? null : _pickSafDrive,
+                  icon: const Icon(Icons.swap_horiz, size: 17),
+                  label: const Text('Change Drive'),
+                ),
+                OutlinedButton.icon(
+                  key: const ValueKey<String>('saf_disconnect_button'),
+                  onPressed: _isBusy ? null : _disconnectSafDrive,
+                  icon: Icon(Icons.link_off, size: 17, color: scheme.error),
+                  label: Text(
+                    'Disconnect SAF',
+                    style: TextStyle(color: scheme.error),
+                  ),
+                ),
+              ],
             ],
           ),
         ],

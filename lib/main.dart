@@ -20,6 +20,7 @@ class BaffleApp extends StatelessWidget {
     this.logger,
     this.logExportDirectoryOverride,
     this.enableDrivePolling = true,
+    this.isAndroidOverride,
   });
 
   final UsbDriveService? driveService;
@@ -27,6 +28,7 @@ class BaffleApp extends StatelessWidget {
   final DiagnosticLogger? logger;
   final Directory? logExportDirectoryOverride;
   final bool enableDrivePolling;
+  final bool? isAndroidOverride;
 
   @override
   Widget build(BuildContext context) {
@@ -62,6 +64,7 @@ class BaffleApp extends StatelessWidget {
         logger: logger,
         logExportDirectoryOverride: logExportDirectoryOverride,
         enableDrivePolling: enableDrivePolling,
+        isAndroidOverride: isAndroidOverride,
       ),
     );
   }

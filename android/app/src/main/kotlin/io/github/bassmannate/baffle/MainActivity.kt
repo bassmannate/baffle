@@ -1,5 +1,6 @@
 package io.github.bassmannate.baffle
 
+import android.content.Intent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -9,8 +10,14 @@ class MainActivity : FlutterActivity() {
         private const val PLATFORM_CHANNEL = "io.github.bassmannate.baffle/platform"
     }
 
+    private var safBridge: SafUsbBridge? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        safBridge?.dispose()
+        val bridge = SafUsbBridge(this)
+        safBridge = bridge
+
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             PLATFORM_CHANNEL,
@@ -23,8 +30,26 @@ class MainActivity : FlutterActivity() {
                     val exportDir = getExternalFilesDir(null) ?: filesDir
                     result.success(exportDir.absolutePath)
                 }
-                else -> result.notImplemented()
+                else -> {
+                    if (!bridge.handleMethodCall(call, result)) {
+                        result.notImplemented()
+                    }
+                }
             }
         }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (safBridge?.onActivityResult(requestCode, resultCode, data) == true) {
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onDestroy() {
+        safBridge?.dispose()
+        safBridge = null
+        super.onDestroy()
     }
 }

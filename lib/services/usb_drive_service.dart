@@ -6,6 +6,7 @@ import '../dsp/wav_codec.dart';
 import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
 import 'diagnostic_logger.dart';
+import 'saf_bridge.dart';
 
 /// Represents a detected mounted USB volume or removable drive path.
 class DetectedDrive {
@@ -13,11 +14,13 @@ class DetectedDrive {
     required this.path,
     required this.label,
     this.looksLikeSonicIr = false,
+    this.isSaf = false,
   });
 
   final String path;
   final String label;
   final bool looksLikeSonicIr;
+  final bool isSaf;
 
   @override
   bool operator ==(Object other) =>
@@ -139,13 +142,31 @@ class _StagedRename {
   final String targetFileName;
 }
 
-/// Pure-Dart USB mass-storage volume detector, native desktop file/folder
+class _StagedSafRename {
+  const _StagedSafRename({
+    required this.slotNumber,
+    required this.sourceDocumentId,
+    required this.sourceFileName,
+    required this.targetFileName,
+    required this.bytes,
+  });
+
+  final int slotNumber;
+  final String sourceDocumentId;
+  final String sourceFileName;
+  final String targetFileName;
+  final Uint8List bytes;
+}
+
+/// Pure-Dart USB mass-storage volume detector, native desktop/SAF file/folder
 /// picker wrapper, drive scanner, and safe SonicIR sync orchestrator.
 class UsbDriveService {
   UsbDriveService({
     IrProcessor? processor,
     WavDecoder? decoder,
     DiagnosticLogger? logger,
+    SafBridge? safBridge,
+    bool? isAndroidOverride,
     DateTime Function()? nowProvider,
     Future<List<DetectedDrive>> Function()? driveDetectorOverride,
     Future<String?> Function({String? initialDirectory})? folderPickerOverride,
@@ -157,6 +178,8 @@ class UsbDriveService {
         _processor = processor ??
             IrProcessor(logger: logger ?? DiagnosticLogger.instance),
         _decoder = decoder ?? const WavDecoder(),
+        _safBridge = safBridge ?? const MethodChannelSafBridge(),
+        _isAndroidOverride = isAndroidOverride,
         _nowProvider = nowProvider ?? DateTime.now,
         _driveDetectorOverride = driveDetectorOverride,
         _folderPickerOverride = folderPickerOverride,
@@ -165,6 +188,8 @@ class UsbDriveService {
   final DiagnosticLogger _logger;
   final IrProcessor _processor;
   final WavDecoder _decoder;
+  final SafBridge _safBridge;
+  final bool? _isAndroidOverride;
   final DateTime Function() _nowProvider;
   final Future<List<DetectedDrive>> Function()? _driveDetectorOverride;
   final Future<String?> Function({String? initialDirectory})?
@@ -174,10 +199,35 @@ class UsbDriveService {
     String? initialDirectory,
   })? _wavPickerOverride;
 
+  String? _lastLoggedSafUri;
+  bool? _lastLoggedSafConnected;
+
+  /// Active SAF bridge (MethodChannel on Android, or injected fake in tests).
+  SafBridge get safBridge => _safBridge;
+
+  /// Whether Android SAF transport and pickers should be used.
+  bool get isAndroid => _isAndroidOverride ?? Platform.isAndroid;
+
   static final RegExp _slotPrefixWavPattern = RegExp(
-    r'^(\d{2}) (.+)\.wav$',
+    r'^(\d{2})[ _](.+)\.wav$',
     caseSensitive: false,
   );
+
+  /// Returns `true` if [entryName] matches one of [profile.indexFilesToDelete]
+  /// (exact match or `<TARGET>.*` cache variant, case-insensitive, excluding `.wav`).
+  static bool isIndexCacheFile(String entryName, DeviceProfile profile) {
+    final lower = entryName.toLowerCase();
+    if (lower.endsWith('.wav')) {
+      return false;
+    }
+    for (final target in profile.indexFilesToDelete) {
+      final targetLower = target.toLowerCase();
+      if (lower == targetLower || lower.startsWith('$targetLower.')) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   /// Returns `true` if [entryName] is an OS metadata directory/file or Baffle's
   /// own backup folder that must be ignored when scanning a USB drive root.
@@ -244,8 +294,8 @@ class UsbDriveService {
     });
   }
 
-  /// Deduplicates and sorts [drives] so volumes that look like a SonicIR pedal
-  /// appear first, then alphabetically by path.
+  /// Deduplicates and sorts [drives] so user-selected Android SAF volumes and
+  /// volumes that look like a SonicIR pedal appear first, then alphabetically.
   static List<DetectedDrive> sortDetectedDrives(
     Iterable<DetectedDrive> drives,
   ) {
@@ -261,29 +311,150 @@ class UsbDriveService {
                   path: normalized,
                   label: drive.label,
                   looksLikeSonicIr: drive.looksLikeSonicIr,
+                  isSaf: drive.isSaf,
                 ),
         );
       }
     }
+    int rank(DetectedDrive d) {
+      if (d.isSaf && d.looksLikeSonicIr) return 0;
+      if (d.isSaf) return 1;
+      if (d.looksLikeSonicIr) return 2;
+      return 3;
+    }
+
     sorted.sort((a, b) {
-      if (a.looksLikeSonicIr != b.looksLikeSonicIr) {
-        return a.looksLikeSonicIr ? -1 : 1;
+      final rankCmp = rank(a).compareTo(rank(b));
+      if (rankCmp != 0) {
+        return rankCmp;
       }
       return a.path.toLowerCase().compareTo(b.path.toLowerCase());
     });
     return sorted;
   }
 
+  /// Queries the persisted Android SAF USB-OTG tree and logs mount/disconnect
+  /// state transitions without flooding routine polling ticks.
+  Future<SafTreeInfo?> getSavedSafTree() async {
+    try {
+      final info = await _safBridge.getSavedSafTreeDirectory();
+      if (info == null) {
+        if (_lastLoggedSafUri != null) {
+          _logger.info(
+            LogCategory.usb,
+            'Cleared persisted SAF USB volume ($_lastLoggedSafUri).',
+          );
+        }
+        _lastLoggedSafUri = null;
+        _lastLoggedSafConnected = null;
+        return null;
+      }
+
+      final uriChanged = _lastLoggedSafUri != info.uri;
+      final statusChanged = _lastLoggedSafConnected != info.connected;
+      if (uriChanged || statusChanged) {
+        if (info.connected) {
+          _logger.info(
+            LogCategory.usb,
+            'SAF USB volume connected: "${info.displayName}" (${info.uri}).',
+          );
+        } else {
+          _logger.warn(
+            LogCategory.usb,
+            'SAF USB volume "${info.displayName}" (${info.uri}) is '
+            'disconnected or permission was revoked.',
+          );
+        }
+        _lastLoggedSafUri = info.uri;
+        _lastLoggedSafConnected = info.connected;
+      }
+      return info;
+    } catch (e) {
+      _logger.error(
+        LogCategory.usb,
+        'Failed to inspect persisted SAF USB volume: $e',
+      );
+      return null;
+    }
+  }
+
+  /// Opens the Android SAF directory picker to pair a SonicIR USB-OTG drive.
+  Future<SafTreeInfo?> pickSafDrive() async {
+    try {
+      final selected = await _safBridge.pickSafTreeDirectory();
+      if (selected == null) {
+        _logger.info(
+          LogCategory.usb,
+          'SAF USB drive selection cancelled by user.',
+        );
+        return null;
+      }
+      _lastLoggedSafUri = selected.uri;
+      _lastLoggedSafConnected = selected.connected;
+      _logger.info(
+        LogCategory.usb,
+        'Selected SAF USB drive: "${selected.displayName}" (${selected.uri}).',
+      );
+      return selected;
+    } catch (e) {
+      _logger.error(LogCategory.usb, 'SAF USB drive selection failed: $e');
+      rethrow;
+    }
+  }
+
+  /// Releases persisted SAF URI permissions and disconnects the paired drive.
+  Future<void> clearSavedSafDrive() async {
+    try {
+      final previousUri = _lastLoggedSafUri;
+      await _safBridge.clearSavedSafTreeDirectory();
+      _lastLoggedSafUri = null;
+      _lastLoggedSafConnected = null;
+      _logger.info(
+        LogCategory.usb,
+        'Disconnected SAF USB drive'
+        '${previousUri != null ? ' ($previousUri)' : ''}.',
+      );
+    } catch (e) {
+      _logger.error(LogCategory.usb, 'Failed to disconnect SAF USB drive: $e');
+      rethrow;
+    }
+  }
+
   /// Auto-detects likely mounted removable USB volumes on Linux, Windows, and
-  /// Android, prioritizing drives that look like a Sonicake SonicIR pedal.
+  /// Android, prioritizing user-paired SAF drives and Sonicake SonicIR volumes.
   Future<List<DetectedDrive>> detectUsbDrives() async {
     if (_driveDetectorOverride != null) {
       return sortDetectedDrives(await _driveDetectorOverride());
     }
 
+    final safDrives = <DetectedDrive>[];
     final candidates = <String>[];
 
-    if (Platform.isLinux) {
+    if (isAndroid) {
+      final savedSaf = await getSavedSafTree();
+      if (savedSaf != null && savedSaf.connected) {
+        final looksLikeSonicIr = await _probeSafLooksLikeSonicIr(savedSaf.uri);
+        safDrives.add(
+          DetectedDrive(
+            path: savedSaf.uri,
+            label: '${savedSaf.displayName} (SAF)',
+            looksLikeSonicIr: looksLikeSonicIr,
+            isSaf: true,
+          ),
+        );
+      }
+
+      for (final parentPath in const <String>['/storage', '/mnt/media_rw']) {
+        final subdirs = await _listImmediateSubdirectories(parentPath);
+        for (final dirPath in subdirs) {
+          final base = IrSlot.extractBaseName(dirPath).toLowerCase();
+          if (base == 'emulated' || base == 'self') {
+            continue;
+          }
+          candidates.add(dirPath);
+        }
+      }
+    } else if (Platform.isLinux) {
       // 1. Check /proc/mounts for mounted removable filesystems under
       //    /media, /run/media, and /mnt.
       try {
@@ -326,20 +497,10 @@ class UsbDriveService {
           // Skip inaccessible drive letters.
         }
       }
-    } else if (Platform.isAndroid) {
-      for (final parentPath in const <String>['/storage', '/mnt/media_rw']) {
-        final subdirs = await _listImmediateSubdirectories(parentPath);
-        for (final dirPath in subdirs) {
-          final base = IrSlot.extractBaseName(dirPath).toLowerCase();
-          if (base == 'emulated' || base == 'self') {
-            continue;
-          }
-          candidates.add(dirPath);
-        }
-      }
     }
 
-    return inspectDriveCandidates(candidates);
+    final fsDrives = await inspectDriveCandidates(candidates);
+    return sortDetectedDrives(<DetectedDrive>[...safDrives, ...fsDrives]);
   }
 
   /// Inspects candidate mount directories, checks whether each looks like a
@@ -395,12 +556,17 @@ class UsbDriveService {
     return dirs;
   }
 
-  /// Opens a native desktop folder picker using zero-dependency `Process.run`
-  /// (`zenity` / `kdialog` on Linux; PowerShell `FolderBrowserDialog` on
-  /// Windows). Returns `null` if cancelled or unavailable.
+  /// Opens a native folder picker (`ACTION_OPEN_DOCUMENT_TREE` on Android;
+  /// zero-dependency `Process.run` `zenity`/`kdialog` on Linux; PowerShell
+  /// `FolderBrowserDialog` on Windows). Returns `null` if cancelled.
   Future<String?> pickFolder({String? initialDirectory}) async {
     if (_folderPickerOverride != null) {
       return _folderPickerOverride(initialDirectory: initialDirectory);
+    }
+
+    if (isAndroid) {
+      final tree = await pickSafDrive();
+      return tree?.uri;
     }
 
     if (Platform.isLinux) {
@@ -458,17 +624,39 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     return null;
   }
 
-  /// Opens a native desktop WAV file picker using zero-dependency `Process.run`
-  /// (`zenity` / `kdialog` on Linux; PowerShell `OpenFileDialog` on Windows).
+  /// Opens a native WAV file picker (`ACTION_OPEN_DOCUMENT` via [SafBridge] on
+  /// Android; `zenity`/`kdialog` on Linux; PowerShell `OpenFileDialog` on Windows).
   Future<List<String>> pickWavFiles({
     bool allowMultiple = true,
     String? initialDirectory,
+    bool? useAndroidSaf,
   }) async {
     if (_wavPickerOverride != null) {
       return _wavPickerOverride(
         allowMultiple: allowMultiple,
         initialDirectory: initialDirectory,
       );
+    }
+
+    if (useAndroidSaf ?? isAndroid) {
+      try {
+        final picked = await _safBridge.pickAudioWavFiles(
+          allowMultiple: allowMultiple,
+        );
+        if (picked.isNotEmpty) {
+          _logger.info(
+            LogCategory.usb,
+            'Imported ${picked.length} WAV file(s) via Android SAF document picker.',
+          );
+        }
+        return picked;
+      } catch (e) {
+        _logger.error(
+          LogCategory.usb,
+          'Android SAF audio picker failed: $e',
+        );
+        rethrow;
+      }
     }
 
     if (Platform.isLinux) {
@@ -549,6 +737,10 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     DeviceProfile profile = DeviceProfile.sonicakeSonicIr,
   }) async {
     final normalizedPath = _normalizeDirectoryPath(drivePath);
+    if (SafBridge.isSafUri(normalizedPath)) {
+      return _scanSafDrive(normalizedPath, profile: profile);
+    }
+
     final dir = Directory(normalizedPath);
     if (!await dir.exists()) {
       _logger.error(
@@ -570,9 +762,6 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     final foundIndexFiles = <String>[];
     final ignoredEntries = <String>[];
 
-    final indexTargetsLower =
-        profile.indexFilesToDelete.map((e) => e.toLowerCase()).toSet();
-
     final wavFiles = <File>[];
 
     await for (final entity
@@ -589,7 +778,7 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         continue;
       }
 
-      if (indexTargetsLower.contains(entryName.toLowerCase())) {
+      if (isIndexCacheFile(entryName, profile)) {
         foundIndexFiles.add(entryName);
         continue;
       }
@@ -719,6 +908,176 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     );
   }
 
+  Future<DriveScanResult> _scanSafDrive(
+    String treeUri, {
+    required DeviceProfile profile,
+  }) async {
+    final List<SafDocumentEntry> children;
+    try {
+      children = await _safBridge.listSafTreeChildren(treeUri);
+    } catch (e) {
+      _logger.error(
+        LogCategory.usb,
+        'SAF scan failed on "$treeUri": $e',
+      );
+      throw FileSystemException(
+        'SAF USB drive is disconnected or permission was revoked ($e).',
+        treeUri,
+      );
+    }
+
+    final slots = List<IrSlot>.generate(
+      profile.slotCount,
+      (index) => IrSlot.empty(index + 1),
+    );
+    final displacedRootWavs = <String>[];
+    final corruptFiles = <String>[];
+    final foundIndexFiles = <String>[];
+    final ignoredEntries = <String>[];
+    final wavEntries = <SafDocumentEntry>[];
+
+    for (final entry in children) {
+      final entryName = entry.name;
+      if (entryName.isEmpty) {
+        continue;
+      }
+      if (isIgnoredSystemEntry(entryName)) {
+        ignoredEntries.add(entryName);
+        continue;
+      }
+      if (entry.isDirectory) {
+        continue;
+      }
+      if (isIndexCacheFile(entryName, profile)) {
+        foundIndexFiles.add(entryName);
+        continue;
+      }
+      if (entryName.toLowerCase().endsWith('.wav')) {
+        wavEntries.add(entry);
+      }
+    }
+
+    wavEntries.sort((a, b) {
+      final ci = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      return ci != 0 ? ci : a.name.compareTo(b.name);
+    });
+
+    for (final entry in wavEntries) {
+      final fileName = entry.name;
+      final match = _slotPrefixWavPattern.firstMatch(fileName);
+      if (match == null) {
+        displacedRootWavs.add(fileName);
+        continue;
+      }
+
+      final slotNum = int.tryParse(match.group(1)!);
+      final rawDisplayName = match.group(2)!.trim();
+      if (slotNum == null ||
+          slotNum < 1 ||
+          slotNum > profile.slotCount ||
+          rawDisplayName.isEmpty) {
+        displacedRootWavs.add(fileName);
+        continue;
+      }
+
+      final slotIndex = slotNum - 1;
+      if (!slots[slotIndex].isEmpty) {
+        displacedRootWavs.add(fileName);
+        continue;
+      }
+
+      final cleanName = IrSlot.sanitizeDisplayName(
+        rawDisplayName,
+        stripLeadingPrefix: false,
+        fallback: 'IR_${slotNum.toString().padLeft(2, '0')}',
+      );
+
+      int? readLength;
+      try {
+        final bytes = await _safBridge.readSafDocumentBytes(
+          treeUri,
+          entry.documentId,
+        );
+        readLength = bytes.length;
+        if (bytes.isEmpty) {
+          corruptFiles.add(fileName);
+          slots[slotIndex] = IrSlot(
+            slotNumber: slotNum,
+            displayName: cleanName,
+            existingDriveFileName: fileName,
+            status: SlotStatus.corrupt,
+            errorMessage: '0-byte file',
+            existingFileSizeBytes: 0,
+          );
+          continue;
+        }
+
+        _decoder.decode(bytes);
+        slots[slotIndex] = IrSlot(
+          slotNumber: slotNum,
+          displayName: cleanName,
+          existingDriveFileName: fileName,
+          status: SlotStatus.onPedal,
+          existingFileSizeBytes: bytes.length,
+        );
+      } on FormatException catch (e) {
+        corruptFiles.add(fileName);
+        slots[slotIndex] = IrSlot(
+          slotNumber: slotNum,
+          displayName: cleanName,
+          existingDriveFileName: fileName,
+          status: SlotStatus.corrupt,
+          errorMessage: 'Invalid WAV: ${e.message}',
+          existingFileSizeBytes: readLength ?? entry.size,
+        );
+      } catch (e) {
+        corruptFiles.add(fileName);
+        slots[slotIndex] = IrSlot(
+          slotNumber: slotNum,
+          displayName: cleanName,
+          existingDriveFileName: fileName,
+          status: SlotStatus.corrupt,
+          errorMessage: 'Unreadable SAF file: $e',
+        );
+      }
+    }
+
+    final occupiedCount =
+        slots.where((s) => s.status == SlotStatus.onPedal).length;
+    _logger.info(
+      LogCategory.usb,
+      'Scanned SAF "$treeUri" (${profile.name}): '
+      '$occupiedCount/${profile.slotCount} valid slot(s), '
+      '${corruptFiles.length} corrupt, '
+      '${displacedRootWavs.length} displaced root WAV(s), '
+      '${foundIndexFiles.length} index file(s) '
+      '${foundIndexFiles.isNotEmpty ? '(${foundIndexFiles.join(', ')})' : ''}'
+      '${ignoredEntries.isNotEmpty ? ', ${ignoredEntries.length} ignored OS entry(ies)' : ''}.',
+    );
+    if (corruptFiles.isNotEmpty) {
+      _logger.warn(
+        LogCategory.usb,
+        'Corrupt/unreadable SAF WAV(s) on "$treeUri": ${corruptFiles.join(', ')}',
+      );
+    }
+    if (displacedRootWavs.isNotEmpty) {
+      _logger.warn(
+        LogCategory.usb,
+        'Displaced/unprefixed SAF root WAV(s) on "$treeUri": ${displacedRootWavs.join(', ')}',
+      );
+    }
+
+    return DriveScanResult(
+      drivePath: treeUri,
+      profile: profile,
+      slots: slots,
+      displacedRootWavs: displacedRootWavs,
+      corruptFiles: corruptFiles,
+      foundIndexFiles: foundIndexFiles,
+      ignoredEntries: ignoredEntries,
+    );
+  }
+
   /// Synchronizes [slots] to [drivePath]:
   /// 1. Pre-converts all `pendingConvert` slots in memory via [IrProcessor].
   /// 2. Moves displaced/replaced/cleared/corrupt root `.wav` files into
@@ -734,6 +1093,16 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     void Function(String message, double progress)? onProgress,
   }) async {
     final normalizedDrivePath = _normalizeDirectoryPath(drivePath);
+    if (SafBridge.isSafUri(normalizedDrivePath)) {
+      return _syncToSafDrive(
+        treeUri: normalizedDrivePath,
+        slots: slots,
+        profile: profile,
+        dspOptions: dspOptions,
+        onProgress: onProgress,
+      );
+    }
+
     try {
       final driveDir = Directory(normalizedDrivePath);
       if (!await driveDir.exists()) {
@@ -767,57 +1136,16 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
       // Phase 1: Pre-convert all pending source WAVs in memory before touching
       // any files on the pedal USB drive.
-      final conversions = <int, _PreparedConversion>{};
-
-      for (int i = 0; i < pendingSlots.length; i++) {
-        final slot = pendingSlots[i];
-        final sourcePath = slot.sourceFilePath;
-        if (sourcePath == null || sourcePath.isEmpty) {
-          throw StateError(
-            'Slot ${slot.formattedSlotNumber} is pending conversion but has no source path.',
-          );
-        }
-
-        onProgress?.call(
-          'Converting slot ${slot.formattedSlotNumber}: ${slot.displayName}...',
-          pendingSlots.isEmpty ? 0.2 : 0.05 + 0.45 * (i / pendingSlots.length),
-        );
-
-        final sourceFile = File(sourcePath);
-        if (!await sourceFile.exists()) {
-          throw FileSystemException(
-            'Source WAV file not found for slot ${slot.formattedSlotNumber}.',
-            sourcePath,
-          );
-        }
-
-        final rawBytes = await sourceFile.readAsBytes();
-        final result = _processor.process(
-          rawBytes,
-          options: effectiveOptions,
-          sourceLabel:
-              'Slot ${slot.formattedSlotNumber} (${IrSlot.extractBaseName(sourcePath)})',
-        );
-        if (result.wavBytes.length != profile.expectedWavByteSize) {
-          throw StateError(
-            'Converted WAV for slot ${slot.formattedSlotNumber} produced '
-            '${result.wavBytes.length} bytes (expected ${profile.expectedWavByteSize}).',
-          );
-        }
-
-        final targetName = slot.targetFileName(profile)!;
-        conversions[slot.slotNumber] = _PreparedConversion(
-          slot: slot,
-          targetFileName: targetName,
-          wavBytes: result.wavBytes,
-        );
-      }
+      final conversions = await _prepareConversions(
+        pendingSlots: pendingSlots,
+        profile: profile,
+        effectiveOptions: effectiveOptions,
+        onProgress: onProgress,
+      );
 
       // Phase 2: Inspect current drive root to identify files to archive vs keep.
       onProgress?.call('Inspecting pedal drive root...', 0.55);
 
-      final indexTargetsLower =
-          profile.indexFilesToDelete.map((e) => e.toLowerCase()).toSet();
       final currentRootWavs = <File>[];
       final currentRootWavNamesLower = <String>{};
       final indexFilesOnDrive = <File>[];
@@ -828,7 +1156,7 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         if (name.isEmpty || isIgnoredSystemEntry(name) || entity is! File) {
           continue;
         }
-        if (indexTargetsLower.contains(name.toLowerCase())) {
+        if (isIndexCacheFile(name, profile)) {
           indexFilesOnDrive.add(entity);
           continue;
         }
@@ -1054,6 +1382,426 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
   }
 
+  Future<Map<int, _PreparedConversion>> _prepareConversions({
+    required List<IrSlot> pendingSlots,
+    required DeviceProfile profile,
+    required IrProcessingOptions effectiveOptions,
+    void Function(String message, double progress)? onProgress,
+  }) async {
+    final conversions = <int, _PreparedConversion>{};
+
+    for (int i = 0; i < pendingSlots.length; i++) {
+      final slot = pendingSlots[i];
+      final sourcePath = slot.sourceFilePath;
+      if (sourcePath == null || sourcePath.isEmpty) {
+        throw StateError(
+          'Slot ${slot.formattedSlotNumber} is pending conversion but has no source path.',
+        );
+      }
+
+      onProgress?.call(
+        'Converting slot ${slot.formattedSlotNumber}: ${slot.displayName}...',
+        pendingSlots.isEmpty ? 0.2 : 0.05 + 0.45 * (i / pendingSlots.length),
+      );
+
+      final sourceFile = File(sourcePath);
+      if (!await sourceFile.exists()) {
+        throw FileSystemException(
+          'Source WAV file not found for slot ${slot.formattedSlotNumber}.',
+          sourcePath,
+        );
+      }
+
+      final rawBytes = await sourceFile.readAsBytes();
+      final result = _processor.process(
+        rawBytes,
+        options: effectiveOptions,
+        sourceLabel:
+            'Slot ${slot.formattedSlotNumber} (${IrSlot.extractBaseName(sourcePath)})',
+      );
+      if (result.wavBytes.length != profile.expectedWavByteSize) {
+        throw StateError(
+          'Converted WAV for slot ${slot.formattedSlotNumber} produced '
+          '${result.wavBytes.length} bytes (expected ${profile.expectedWavByteSize}).',
+        );
+      }
+
+      final targetName = slot.targetFileName(profile)!;
+      conversions[slot.slotNumber] = _PreparedConversion(
+        slot: slot,
+        targetFileName: targetName,
+        wavBytes: result.wavBytes,
+      );
+    }
+
+    return conversions;
+  }
+
+  Future<SyncResult> _syncToSafDrive({
+    required String treeUri,
+    required List<IrSlot> slots,
+    required DeviceProfile profile,
+    required IrProcessingOptions dspOptions,
+    void Function(String message, double progress)? onProgress,
+  }) async {
+    try {
+      if (slots.length != profile.slotCount) {
+        throw ArgumentError.value(
+          slots.length,
+          'slots.length',
+          'Expected ${profile.slotCount} slots for ${profile.name}.',
+        );
+      }
+
+      // Verify SAF tree is reachable before doing any conversion/sync work.
+      final List<SafDocumentEntry> rootEntries;
+      try {
+        rootEntries = await _safBridge.listSafTreeChildren(treeUri);
+      } catch (e) {
+        throw FileSystemException(
+          'SAF USB drive is disconnected or permission was revoked ($e).',
+          treeUri,
+        );
+      }
+
+      final effectiveOptions = dspOptions.copyWith(
+        targetSampleRate: profile.sampleRate,
+        targetLengthSamples: profile.sampleLength,
+      );
+
+      final pendingSlots = slots
+          .where((s) => s.status == SlotStatus.pendingConvert)
+          .toList();
+      final activeCount = slots.where((s) => s.isActive).length;
+      _logger.info(
+        LogCategory.sync,
+        'Starting SAF sync to "$treeUri" (${profile.name}): '
+        '$activeCount active slot(s), ${pendingSlots.length} pending DSP conversion(s).',
+      );
+
+      // Phase 1: Pre-convert all pending source WAVs in memory before touching
+      // any documents on the SAF USB volume.
+      final conversions = await _prepareConversions(
+        pendingSlots: pendingSlots,
+        profile: profile,
+        effectiveOptions: effectiveOptions,
+        onProgress: onProgress,
+      );
+
+      // Phase 2: Inspect current SAF drive root to identify files to archive vs keep.
+      onProgress?.call('Inspecting SAF pedal drive root...', 0.55);
+
+      final currentRootWavs = <SafDocumentEntry>[];
+      final rootWavByLowerName = <String, SafDocumentEntry>{};
+      final indexFilesOnDrive = <SafDocumentEntry>[];
+
+      for (final entry in rootEntries) {
+        final name = entry.name;
+        if (name.isEmpty || isIgnoredSystemEntry(name) || entry.isDirectory) {
+          continue;
+        }
+        if (isIndexCacheFile(name, profile)) {
+          indexFilesOnDrive.add(entry);
+          continue;
+        }
+        if (name.toLowerCase().endsWith('.wav')) {
+          currentRootWavs.add(entry);
+          rootWavByLowerName.putIfAbsent(name.toLowerCase(), () => entry);
+        }
+      }
+
+      final preservedExistingNamesLower = <String>{};
+      for (final slot in slots) {
+        if ((slot.status == SlotStatus.onPedal ||
+                slot.status == SlotStatus.renamed) &&
+            slot.existingDriveFileName != null) {
+          final lowerName = slot.existingDriveFileName!.toLowerCase();
+          if (rootWavByLowerName.containsKey(lowerName)) {
+            preservedExistingNamesLower.add(lowerName);
+          }
+        }
+      }
+
+      final filesToBackup = <SafDocumentEntry>[];
+      for (final wavEntry in currentRootWavs) {
+        if (!preservedExistingNamesLower.contains(wavEntry.name.toLowerCase())) {
+          filesToBackup.add(wavEntry);
+        }
+      }
+
+      // Phase 3: Archive displaced/replaced/cleared/corrupt WAVs to `_baffle_backup/`.
+      String? backupDirPath;
+      final backedUpFiles = <String>[];
+
+      if (filesToBackup.isNotEmpty) {
+        onProgress?.call(
+          'Archiving ${filesToBackup.length} file(s) to _baffle_backup/...',
+          0.65,
+        );
+        final timestamp = _formatBackupTimestamp(_nowProvider());
+        backupDirPath = '_baffle_backup/';
+
+        for (final entry in filesToBackup) {
+          final backupName = '${timestamp}_${entry.name}';
+          await _safBridge.archiveSafDocumentToBackup(
+            treeUri,
+            documentId: entry.documentId,
+            backupFileName: backupName,
+          );
+          backedUpFiles.add(entry.name);
+        }
+        _logger.info(
+          LogCategory.sync,
+          'Archived ${backedUpFiles.length} SAF file(s) to "_baffle_backup/": '
+          '${backedUpFiles.join(', ')}',
+        );
+      }
+
+      // Phase 4: Safely rename/reorder preserved pedal files without collisions
+      // by reading payloads into memory, removing old source docs, and writing
+      // them under their new slot filenames.
+      onProgress?.call(
+        'Arranging dial slots 01..${profile.slotCount}...',
+        0.75,
+      );
+
+      final stagedRenames = <_StagedSafRename>[];
+      int unchangedCount = 0;
+      int renamedCount = 0;
+
+      for (final slot in slots) {
+        if (slot.status != SlotStatus.onPedal &&
+            slot.status != SlotStatus.renamed) {
+          continue;
+        }
+
+        final existingName = slot.existingDriveFileName;
+        final targetName = slot.targetFileName(profile)!;
+        final existingEntry = existingName == null
+            ? null
+            : rootWavByLowerName[existingName.toLowerCase()];
+        if (existingName == null || existingEntry == null) {
+          throw FileSystemException(
+            'Expected pedal SAF file "$existingName" missing during sync.',
+            treeUri,
+          );
+        }
+
+        if (existingEntry.name == targetName) {
+          unchangedCount++;
+          continue;
+        }
+
+        final existingBytes = await _safBridge.readSafDocumentBytes(
+          treeUri,
+          existingEntry.documentId,
+        );
+        stagedRenames.add(
+          _StagedSafRename(
+            slotNumber: slot.slotNumber,
+            sourceDocumentId: existingEntry.documentId,
+            sourceFileName: existingEntry.name,
+            targetFileName: targetName,
+            bytes: existingBytes,
+          ),
+        );
+      }
+
+      for (final staged in stagedRenames) {
+        await _safBridge.deleteSafDocument(treeUri, staged.sourceDocumentId);
+      }
+      for (final staged in stagedRenames) {
+        await _safBridge.writeSafDocumentBytes(
+          treeUri,
+          fileName: staged.targetFileName,
+          mimeType: 'audio/wav',
+          bytes: staged.bytes,
+        );
+        renamedCount++;
+      }
+      if (renamedCount > 0) {
+        _logger.info(
+          LogCategory.sync,
+          'Renamed/reordered $renamedCount SAF pedal slot file(s).',
+        );
+      }
+
+      // Phase 5: Write converted WAV files for pendingConvert slots.
+      onProgress?.call('Writing converted IR files to SAF pedal...', 0.85);
+      int convertedCount = 0;
+      for (final slot in slots) {
+        final prepared = conversions[slot.slotNumber];
+        if (prepared == null) {
+          continue;
+        }
+        await _safBridge.writeSafDocumentBytes(
+          treeUri,
+          fileName: prepared.targetFileName,
+          mimeType: 'audio/wav',
+          bytes: prepared.wavBytes,
+        );
+        convertedCount++;
+      }
+
+      // Phase 6: Delete FILELIST / FILELIST.* index cache files over SAF.
+      onProgress?.call('Clearing pedal index cache...', 0.92);
+      final deletedIndexFiles = <String>[];
+      for (final indexEntry in indexFilesOnDrive) {
+        final deleted = await _safBridge.deleteSafDocument(
+          treeUri,
+          indexEntry.documentId,
+        );
+        if (deleted) {
+          deletedIndexFiles.add(indexEntry.name);
+        } else {
+          _logger.warn(
+            LogCategory.sync,
+            'SAF delete returned false for index file "${indexEntry.name}".',
+          );
+        }
+      }
+      if (deletedIndexFiles.isNotEmpty) {
+        _logger.info(
+          LogCategory.sync,
+          'Deleted SAF pedal index file(s) for re-indexing: '
+          '${deletedIndexFiles.join(', ')}',
+        );
+      }
+
+      // Phase 7: Verify all active slot files exist and check exact byte size.
+      onProgress?.call('Verifying written SAF WAV files...', 0.97);
+      final updatedChildren = await _safBridge.listSafTreeChildren(treeUri);
+      final childByExactName = <String, SafDocumentEntry>{};
+      final childByLowerName = <String, SafDocumentEntry>{};
+      for (final entry in updatedChildren) {
+        if (!entry.isDirectory) {
+          childByExactName[entry.name] = entry;
+          childByLowerName.putIfAbsent(entry.name.toLowerCase(), () => entry);
+        }
+      }
+
+      final verifiedSlots = <SyncedSlotVerification>[];
+      final warnings = <String>[];
+
+      for (final slot in slots) {
+        if (!slot.isActive) {
+          continue;
+        }
+        final targetName = slot.targetFileName(profile)!;
+        final matchedEntry = childByExactName[targetName] ??
+            childByLowerName[targetName.toLowerCase()];
+        if (matchedEntry == null) {
+          throw StateError(
+            'Verification failed: expected SAF slot file "$targetName" does not exist after sync.',
+          );
+        }
+
+        int byteSize = matchedEntry.size;
+        if (byteSize <= 0) {
+          final verifyBytes = await _safBridge.readSafDocumentBytes(
+            treeUri,
+            matchedEntry.documentId,
+          );
+          byteSize = verifyBytes.length;
+        }
+
+        final wasConverted = conversions.containsKey(slot.slotNumber);
+        final wasRenamed =
+            !wasConverted && slot.existingDriveFileName != targetName;
+        final matchesSpec = byteSize == profile.expectedWavByteSize;
+
+        if (wasConverted && !matchesSpec) {
+          throw StateError(
+            'Verification failed: converted SAF file "$targetName" is $byteSize bytes '
+            '(expected ${profile.expectedWavByteSize} bytes).',
+          );
+        }
+
+        if (!matchesSpec) {
+          final warning =
+              'Existing SAF pedal file "$targetName" is $byteSize bytes '
+              '(expected ${profile.expectedWavByteSize} bytes).';
+          warnings.add(warning);
+          _logger.warn(LogCategory.sync, warning);
+        }
+
+        verifiedSlots.add(
+          SyncedSlotVerification(
+            slotNumber: slot.slotNumber,
+            fileName: targetName,
+            byteSize: byteSize,
+            wasConverted: wasConverted,
+            wasRenamed: wasRenamed,
+            sizeMatchesSpec: matchesSpec,
+          ),
+        );
+      }
+
+      onProgress?.call('Sync complete.', 1.0);
+      _logger.info(
+        LogCategory.sync,
+        'SAF sync complete on "$treeUri": '
+        '${verifiedSlots.length} slot(s) verified '
+        '($convertedCount converted, $renamedCount renamed, $unchangedCount unchanged), '
+        '${backedUpFiles.length} backed up, '
+        '${deletedIndexFiles.isNotEmpty ? 'deleted ${deletedIndexFiles.join(', ')}' : 'no FILELIST present'}.',
+      );
+
+      return SyncResult(
+        drivePath: treeUri,
+        syncedSlotCount: verifiedSlots.length,
+        convertedCount: convertedCount,
+        renamedCount: renamedCount,
+        unchangedCount: unchangedCount,
+        backedUpFileCount: backedUpFiles.length,
+        backedUpFiles: backedUpFiles,
+        backupDirectoryPath: backupDirPath,
+        indexFileDeleted: deletedIndexFiles.isNotEmpty,
+        deletedIndexFiles: deletedIndexFiles,
+        verifiedSlots: verifiedSlots,
+        warnings: warnings,
+      );
+    } catch (e) {
+      _logger.error(
+        LogCategory.sync,
+        'SAF sync failed on "$treeUri": $e',
+      );
+      rethrow;
+    }
+  }
+
+  Future<bool> _probeSafLooksLikeSonicIr(String treeUri) async {
+    try {
+      final children = await _safBridge.listSafTreeChildren(treeUri);
+      for (final entry in children) {
+        if (entry.isDirectory) {
+          continue;
+        }
+        if (isIndexCacheFile(entry.name, DeviceProfile.sonicakeSonicIr)) {
+          return true;
+        }
+        final match = _slotPrefixWavPattern.firstMatch(entry.name);
+        if (match != null) {
+          final slotNum = int.tryParse(match.group(1)!);
+          final display = match.group(2)!.trim();
+          if (slotNum != null &&
+              slotNum >= 1 &&
+              slotNum <= DeviceProfile.sonicakeSonicIr.slotCount &&
+              display.isNotEmpty) {
+            return true;
+          }
+        }
+      }
+    } catch (e) {
+      _logger.warn(
+        LogCategory.usb,
+        'Failed to probe SAF volume "$treeUri": $e',
+      );
+      return false;
+    }
+    return false;
+  }
+
   Future<bool> _probeLooksLikeSonicIr(String dirPath) async {
     try {
       final dir = Directory(dirPath);
@@ -1061,7 +1809,7 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
           in dir.list(recursive: false, followLinks: false)) {
         final name = IrSlot.extractBaseName(entity.path);
         if (entity is File) {
-          if (name.toUpperCase() == 'FILELIST') {
+          if (isIndexCacheFile(name, DeviceProfile.sonicakeSonicIr)) {
             return true;
           }
           final match = _slotPrefixWavPattern.firstMatch(name);
@@ -1098,19 +1846,22 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     }
   }
 
+  static String _formatBackupTimestamp(DateTime now) {
+    return '${now.year.toString().padLeft(4, '0')}'
+        '${now.month.toString().padLeft(2, '0')}'
+        '${now.day.toString().padLeft(2, '0')}_'
+        '${now.hour.toString().padLeft(2, '0')}'
+        '${now.minute.toString().padLeft(2, '0')}'
+        '${now.second.toString().padLeft(2, '0')}';
+  }
+
   Future<Directory> _createUniqueBackupDirectory(String drivePath) async {
     final backupRoot = Directory(_joinPath(drivePath, '_baffle_backup'));
     if (!await backupRoot.exists()) {
       await backupRoot.create(recursive: true);
     }
 
-    final now = _nowProvider();
-    final timestamp = '${now.year.toString().padLeft(4, '0')}'
-        '${now.month.toString().padLeft(2, '0')}'
-        '${now.day.toString().padLeft(2, '0')}_'
-        '${now.hour.toString().padLeft(2, '0')}'
-        '${now.minute.toString().padLeft(2, '0')}'
-        '${now.second.toString().padLeft(2, '0')}';
+    final timestamp = _formatBackupTimestamp(_nowProvider());
 
     var candidate = Directory(_joinPath(backupRoot.path, timestamp));
     int suffix = 1;
@@ -1167,6 +1918,9 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 
   static String _normalizeDirectoryPath(String path) {
     var trimmed = path.trim();
+    if (SafBridge.isSafUri(trimmed)) {
+      return trimmed;
+    }
     if (trimmed.length > 1 &&
         (trimmed.endsWith('/') || trimmed.endsWith('\\'))) {
       // Preserve Windows drive root like "D:\".

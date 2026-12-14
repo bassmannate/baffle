@@ -5,9 +5,13 @@ import 'dart:typed_data';
 
 import 'package:baffle/dsp/wav_codec.dart';
 import 'package:baffle/main.dart';
+import 'package:baffle/services/diagnostic_logger.dart';
+import 'package:baffle/services/saf_bridge.dart';
 import 'package:baffle/services/usb_drive_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import '../services/saf_bridge_sync_test.dart';
 
 Uint8List _makeValidSonicIrBytes({double marker = 0.4}) {
   const encoder = WavEncoder();
@@ -342,6 +346,100 @@ void main() {
     expect(find.text('HotplugCab'), findsNothing);
     expect(find.byKey(const ValueKey<String>('status_banner')), findsOneWidget);
     expect(find.textContaining('USB drive disconnected'), findsOneWidget);
+  }, timeout: const Timeout(Duration(seconds: 15)));
+
+  testWidgets('renders Android SAF drive selection UI when isAndroidOverride is true and handles pair, audio import, and disconnect', (tester) async {
+    configureDesktopViewport(tester);
+
+    const safUri =
+        'content://com.android.externalstorage.documents/tree/SONIC-OTG%3A';
+    final importedLocalPath = '${localDir.path}/06 AndroidCab.wav';
+    File(importedLocalPath).writeAsBytesSync(_make48kStereoWavBytes());
+
+    final fakeSaf = FakeSafBridge(
+      savedTree: null,
+      nextPickResult: const SafTreeInfo(
+        uri: safUri,
+        displayName: 'SONICIR_OTG',
+        connected: true,
+      ),
+      nextPickedAudioPaths: <String>[importedLocalPath],
+    )..seedFile('01 PedalClean.wav', _makeValidSonicIrBytes(marker: 0.45));
+
+    final logger = DiagnosticLogger();
+    final service = UsbDriveService(
+      logger: logger,
+      safBridge: fakeSaf,
+      isAndroidOverride: true,
+    );
+
+    await tester.pumpWidget(
+      BaffleApp(
+        driveService: service,
+        logger: logger,
+        enableDrivePolling: false,
+        isAndroidOverride: true,
+      ),
+    );
+    await pumpUntilIoIdle(tester);
+
+    // Compact Android SAF control bar is shown with pairing button
+    expect(
+      find.byKey(const ValueKey<String>('android_saf_control_bar')),
+      findsOneWidget,
+    );
+    expect(find.text('Select SonicIR USB Drive (SAF)'), findsOneWidget);
+
+    // Tap Select SonicIR USB Drive (SAF) -> pairs, scans, and shows status + Change/Disconnect buttons
+    await tester.tap(find.byKey(const ValueKey<String>('saf_select_drive_button')));
+    await pumpUntilIoIdle(tester);
+
+    expect(fakeSaf.pickTreeCalls, 1);
+    expect(find.text('SONICIR_OTG'), findsOneWidget);
+    expect(find.text('Connected'), findsOneWidget);
+    expect(find.text('Change Drive'), findsOneWidget);
+    expect(find.text('Disconnect SAF'), findsOneWidget);
+    expect(find.text('PedalClean'), findsOneWidget);
+    expect(find.text('On Pedal'), findsOneWidget);
+
+    // Batch import WAVs on Android invokes SafBridge.pickAudioWavFiles()
+    await tester.tap(find.byKey(const ValueKey<String>('batch_import_button')));
+    await pumpUntilIoIdle(tester);
+
+    expect(fakeSaf.pickAudioCalls, 1);
+    expect(find.text('AndroidCab'), findsOneWidget);
+    expect(find.text('Ready'), findsOneWidget);
+
+    // Disconnect SAF releases permission and returns to unpaired control bar
+    await tester.tap(find.byKey(const ValueKey<String>('saf_disconnect_button')));
+    await pumpUntilIoIdle(tester);
+
+    expect(fakeSaf.clearTreeCalls, 1);
+    expect(find.text('Select SonicIR USB Drive (SAF)'), findsOneWidget);
+    expect(find.text('PedalClean'), findsNothing);
+  }, timeout: const Timeout(Duration(seconds: 15)));
+
+  testWidgets('hides Android SAF control bar on desktop when isAndroidOverride is false', (tester) async {
+    configureDesktopViewport(tester);
+
+    final service = UsbDriveService(
+      driveDetectorOverride: () async => const <DetectedDrive>[],
+      isAndroidOverride: false,
+    );
+
+    await tester.pumpWidget(
+      BaffleApp(
+        driveService: service,
+        enableDrivePolling: false,
+        isAndroidOverride: false,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byKey(const ValueKey<String>('android_saf_control_bar')),
+      findsNothing,
+    );
   }, timeout: const Timeout(Duration(seconds: 15)));
 }
 

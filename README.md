@@ -14,14 +14,16 @@ Baffle is built with **strictly zero external pub dependencies** — only the Fl
 - `lib/core/` — Single-source-of-truth application metadata (`AppInfo`: name, version, app ID, repository URL, and Android platform channel).
 - `lib/dsp/` — Pure-Dart WAV parser (16-bit PCM, 24-bit PCM, 32-bit IEEE float, `WAVE_FORMAT_EXTENSIBLE`), stereo-to-mono downmixer, windowed-sinc resampler, truncation with optional cosine tail fade-out, Peak/RMS normalizer with peak-clip safety, and 24-bit mono 44.1 kHz WAV encoder.
 - `lib/models/` — `DeviceProfile` (`Sonicake SonicIR`, `M-Vave IR Box`) and `IrSlot` / `SlotEntry` state + FAT32/exFAT filename sanitization and leading prefix stripping.
-- `lib/services/` — Pure-Dart `UsbDriveService` (Linux/Windows/Android volume detection, zero-dependency `Process.run` file/folder pickers, safe `_baffle_backup/` sync, `FILELIST` removal, byte verification), bounded ring-buffer `DiagnosticLogger`, cross-platform `PlatformPaths` (with lightweight Android `MethodChannel`), and portable `RigBankService` local preset storage.
+- `lib/services/` — Pure-Dart `UsbDriveService` (Linux/Windows/Android volume detection, zero-dependency desktop `Process.run` pickers & Android SAF USB-OTG bridge `SafBridge`, safe `_baffle_backup/` sync, `FILELIST`/`FILELIST.*` removal, byte verification), bounded ring-buffer `DiagnosticLogger`, cross-platform `PlatformPaths`, and portable `RigBankService` local preset storage (backed by lightweight zero-dependency Kotlin `SafUsbBridge.kt` / `MainActivity.kt` on `MethodChannel('io.github.bassmannate.baffle/platform')`).
 - `lib/ui/` — Dark-mode Material 3 SonicIR 11-slot manager, batch DSP control bar, reorderable slot list, inline rename dialog, Rig Banks preset manager dialog, About & Tester Diagnostics dialog, drive warnings, and post-sync confirmation.
 
 See [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) for architecture rules and [SPEC.md](SPEC.md) for detailed format and device specifications.
 
 ## SonicIR 11-Slot Manager & Safe USB Sync
 
-1. **Select or Browse Drive**: Pick an auto-detected USB volume, use **Browse Folder**, or enter a directory path manually, then click **Scan Drive**.
+1. **Select or Browse Drive**:
+   - **Linux & Windows**: Pick an auto-detected USB volume, use **Browse Folder**, or enter a directory path manually, then click **Scan Drive**.
+   - **Android (USB-OTG via SAF)**: Tap **Select SonicIR USB Drive (SAF)** in the Android USB-OTG bar to grant persistable Storage Access Framework folder access to your OTG-connected SonicIR pedal (with **Change Drive**, **Disconnect SAF**, live connection status, and native Android `ACTION_OPEN_DOCUMENT` WAV importing).
 2. **Drive Safety Checks**: OS metadata folders (`.Trash-*`, `System Volume Information`, `$RECYCLE.BIN`, `.Spotlight-V100`, `.fseventsd`, `_baffle_backup`) are ignored. Any 0-byte/invalid WAVs are flagged as `Corrupt`, and any unprefixed or out-of-range root WAVs are flagged so they don't shift dial slots `01`–`11`.
 3. **Configure Batch DSP & Arrange Slots**: Choose **Peak** or **RMS** normalization (with peak-clip safety), adjust target level and cosine tail fade-out, batch-import local WAVs, rename IRs inline, or drag handles to reorder slots `01`–`11`.
 4. **Sync to Pedal**:
@@ -65,4 +67,4 @@ flutter test
 
 ## Current Status
 
-**Milestone 3A (Complete)**: Pure-Dart DSP engine (`lib/dsp/`), desktop USB mass-storage scanner & safe sync (`lib/services/usb_drive_service.dart`), SonicIR 11-slot studio UI (`lib/ui/`), bounded ring-buffer `DiagnosticLogger`, About & Tester Diagnostics dialog (`lib/ui/about_dialog.dart`), and portable local **Rig Banks** preset storage (`lib/services/rig_bank_service.dart`, `lib/ui/rig_bank_dialog.dart`) are complete and verified. Up next is **Milestone 3B** (Android SAF USB OTG transport and CI/CD release builds). See [STATUS.md](STATUS.md) for the full roadmap.
+**Milestone 3 Complete (3A + 3B)**: Pure-Dart DSP engine (`lib/dsp/`), cross-platform USB mass-storage & Android SAF USB-OTG scanner/sync (`lib/services/usb_drive_service.dart`, `lib/services/saf_bridge.dart`, `android/app/src/main/kotlin/io/github/bassmannate/baffle/SafUsbBridge.kt`), SonicIR 11-slot studio UI with Android SAF controls (`lib/ui/`), bounded ring-buffer `DiagnosticLogger`, About & Tester Diagnostics dialog (`lib/ui/about_dialog.dart`), and portable local **Rig Banks** preset storage (`lib/services/rig_bank_service.dart`, `lib/ui/rig_bank_dialog.dart`) are complete and verified (54 passing tests, zero external dependencies). Up next is **Milestone 4** (CI/CD release workflows and M-Vave IR Box support). See [STATUS.md](STATUS.md) for the full roadmap.

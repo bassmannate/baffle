@@ -1,10 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
 import 'diagnostic_logger.dart';
 import 'platform_paths.dart';
+import 'saf_bridge.dart';
 
 /// Persisted metadata for a single dial slot inside a saved Rig Bank.
 class RigBankSlotMetadata {
@@ -188,9 +190,11 @@ class RigBankService {
   RigBankService({
     Directory? baseDirectoryOverride,
     DiagnosticLogger? logger,
+    SafBridge? safBridge,
     DateTime Function()? nowProvider,
   })  : _baseDirectoryOverride = baseDirectoryOverride,
         _logger = logger ?? DiagnosticLogger.instance,
+        _safBridge = safBridge ?? const MethodChannelSafBridge(),
         _nowProvider = nowProvider ?? DateTime.now;
 
   static const String _manifestFileName = 'bank.json';
@@ -200,6 +204,7 @@ class RigBankService {
 
   final Directory? _baseDirectoryOverride;
   final DiagnosticLogger _logger;
+  final SafBridge _safBridge;
   final DateTime Function() _nowProvider;
 
   /// Resolves the root banks storage directory for the active OS (or returns
@@ -332,15 +337,73 @@ class RigBankService {
         await bankDir.create(recursive: true);
       }
 
-      // First resolve and validate all occupied slot source WAV files before
+      // First resolve and validate all occupied slot source WAV files (or SAF
+      // documents when activeDrivePath is an Android content:// URI) before
       // mutating the bank folder.
       final slotSources = <int, File>{};
+      final safSlotPayloads = <int, Uint8List>{};
+      final safOriginalNames = <int, String>{};
+      final isSafDrive =
+          activeDrivePath != null && SafBridge.isSafUri(activeDrivePath);
+      Map<String, SafDocumentEntry>? safChildrenByLowerName;
+
+      if (isSafDrive) {
+        final needsSafRead = slots.any(
+          (s) =>
+              s.isActive &&
+              (s.sourceFilePath == null || s.sourceFilePath!.isEmpty) &&
+              s.existingDriveFileName != null &&
+              s.existingDriveFileName!.isNotEmpty,
+        );
+        if (needsSafRead) {
+          final children = await _safBridge.listSafTreeChildren(activeDrivePath);
+          safChildrenByLowerName = <String, SafDocumentEntry>{
+            for (final c in children)
+              if (!c.isDirectory) c.name.toLowerCase(): c,
+          };
+        }
+      }
+
       for (int i = 0; i < slots.length; i++) {
         final slot = slots[i];
         final slotNum = i + 1;
         if (!slot.isActive) {
           continue;
         }
+        final localPath = slot.sourceFilePath;
+        if (localPath != null && localPath.isNotEmpty) {
+          final localFile = File(localPath);
+          if (!await localFile.exists()) {
+            throw FileSystemException(
+              'WAV file missing for slot ${slotNum.toString().padLeft(2, '0')} '
+              '("${slot.displayName}").',
+              localPath,
+            );
+          }
+          slotSources[slotNum] = localFile;
+          continue;
+        }
+
+        if (isSafDrive &&
+            slot.existingDriveFileName != null &&
+            slot.existingDriveFileName!.isNotEmpty) {
+          final entry =
+              safChildrenByLowerName?[slot.existingDriveFileName!.toLowerCase()];
+          if (entry == null) {
+            throw FileSystemException(
+              'SAF WAV file missing for slot ${slotNum.toString().padLeft(2, '0')} '
+              '("${slot.displayName}").',
+              slot.existingDriveFileName,
+            );
+          }
+          safSlotPayloads[slotNum] = await _safBridge.readSafDocumentBytes(
+            activeDrivePath,
+            entry.documentId,
+          );
+          safOriginalNames[slotNum] = entry.name;
+          continue;
+        }
+
         final sourceFile = _resolveSlotSourceFile(slot, activeDrivePath);
         if (sourceFile == null || !await sourceFile.exists()) {
           throw FileSystemException(
@@ -360,6 +423,7 @@ class RigBankService {
         final destFile = File(PlatformPaths.joinPath(bankDir.path, wavName));
 
         final sourceFile = slotSources[slotNum];
+        final safBytes = safSlotPayloads[slotNum];
         if (sourceFile != null) {
           final sameFile = await _isSameFile(sourceFile, destFile);
           if (!sameFile) {
@@ -377,6 +441,21 @@ class RigBankService {
               displayName: cleanName,
               wavFileName: wavName,
               originalFileName: IrSlot.extractBaseName(sourceFile.path),
+            ),
+          );
+        } else if (safBytes != null) {
+          await destFile.writeAsBytes(safBytes, flush: true);
+          final cleanName = IrSlot.sanitizeDisplayName(
+            slot.displayName,
+            stripLeadingPrefix: false,
+            fallback: 'IR_${slotNum.toString().padLeft(2, '0')}',
+          );
+          metadataList.add(
+            RigBankSlotMetadata(
+              slotNumber: slotNum,
+              displayName: cleanName,
+              wavFileName: wavName,
+              originalFileName: safOriginalNames[slotNum],
             ),
           );
         } else {
