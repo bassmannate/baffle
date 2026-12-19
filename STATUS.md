@@ -31,6 +31,13 @@
 - [x] Add compact Android USB-OTG SAF drive controls (**Select SonicIR USB Drive (SAF)** / **Change Drive** / **Disconnect SAF** with live volume name and connection badge) and Android SAF WAV picker integration to `SlotManagerScreen` (`lib/ui/slot_manager_screen.dart`).
 - [x] Add unit and widget tests (`test/services/saf_bridge_sync_test.dart`, `test/ui/slot_manager_test.dart`) verified with `flutter analyze` (0 issues), `flutter test` (54 passing), and `./gradlew compileDebugKotlin`.
 
-## Milestone 4: Automated Release Builds & Future Hardware Targets *(Planned)*
-- [ ] Set up GitHub Actions CI/CD release workflows for Linux (AppImage / `.deb`), Windows, and Android (APK).
-- [ ] Implement M-Vave IR Box MIDI/BLE transport and per-slot EQ / HPF / LPF controls.
+## Milestone 4A: Desktop Native File Picker & Import/Sync UX Polish *(Complete)*
+- [x] Implement pure `dart:io` `DesktopPickerService` (`lib/services/desktop_picker_service.dart`) with injectable `ProcessRunner`, platform override, and `DiagnosticLogger` instrumentation: Linux `zenity` with automatic `kdialog` fallback (treating cancel exit code `1` as empty/`null`, throwing a clear typed `DesktopPickerException` when neither tool is installed), Windows `powershell.exe -NoProfile -NonInteractive -STA` with UTF-8 output encoding, single-quote escaping, and `System.Windows.Forms` `OpenFileDialog`/`FolderBrowserDialog`, plus graceful no-op behavior on Android/unsupported platforms.
+- [x] Wire `DesktopPickerService` into `UsbDriveService` and `SlotManagerScreen` (`lib/ui/slot_manager_screen.dart`, `lib/ui/widgets/dsp_control_bar.dart`): desktop-only **Add WAVs...** (loads into open slots or prompts clearly when all 11 slots are full), **Import Folder...** (scans sorted `.wav` files and lets users fill empty slots or confirm replacing all), per-slot single-WAV assign/replace, and **Browse Folder...** alongside USB auto-detection and manual path entry fallback — while keeping Android SAF controls exclusive to Android.
+- [x] Implement dry-run `UsbDriveService.previewSync` (desktop `dart:io` and Android SAF parity) and the **Pre-Sync Preview / Confirmation Dialog** (`lib/ui/sync_preview_dialog.dart`) summarizing target path/profile, slots to write/rename (slot number, filename, target byte size, sample count), slots to clear, `_baffle_backup/` archive list, and `FILELIST` deletion notice — with Cancel/Confirm Sync and a non-blocking *"Nothing to sync"* notice when no changes exist.
+- [x] Add comprehensive unit & widget tests in `test/desktop_picker_service_test.dart`, `test/ui/sync_preview_dialog_test.dart`, and `test/ui/slot_manager_test.dart` verified with `flutter analyze` (0 issues), `flutter test` (71 passing), and `flutter build linux --debug`.
+
+## Milestone 4B–4D: Native Drag-and-Drop, Release CI/CD & Future Hardware *(Planned)*
+- [ ] **Milestone 4B**: Native C++ desktop drag-and-drop (`linux/runner/` GTK drag-and-drop & `windows/runner/` Win32 `WM_DROPFILES`) for dropping WAV files and folders directly onto slots.
+- [ ] **Milestone 4C**: GitHub Actions CI/CD release workflows for Linux (AppImage / `.deb`), Windows, and Android (APK).
+- [ ] **Milestone 4D**: Implement M-Vave IR Box MIDI/BLE transport and per-slot EQ / HPF / LPF controls.

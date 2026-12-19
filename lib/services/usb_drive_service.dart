@@ -5,6 +5,7 @@ import '../dsp/ir_processor.dart';
 import '../dsp/wav_codec.dart';
 import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
+import 'desktop_picker_service.dart';
 import 'diagnostic_logger.dart';
 import 'saf_bridge.dart';
 
@@ -118,6 +119,100 @@ class SyncResult {
   bool get allVerified => verifiedSlots.every((v) => v.sizeMatchesSpec);
 }
 
+/// Action kind for a slot that will be written or renamed during a sync.
+enum SyncWriteKind {
+  /// New or replacement local WAV that will be DSP-converted and written.
+  convertAndWrite,
+
+  /// Existing pedal WAV that will be renamed and/or moved to a new dial slot.
+  renameOrReorder,
+}
+
+/// Preview entry describing a single slot write or rename/reorder operation.
+class SyncPreviewSlotWrite {
+  const SyncPreviewSlotWrite({
+    required this.slotNumber,
+    required this.targetFileName,
+    required this.targetByteSize,
+    required this.sampleLength,
+    required this.kind,
+    this.sourceFileName,
+    this.previousFileName,
+  });
+
+  final int slotNumber;
+  final String targetFileName;
+  final int targetByteSize;
+  final int sampleLength;
+  final SyncWriteKind kind;
+  final String? sourceFileName;
+  final String? previousFileName;
+
+  String get formattedSlotNumber => slotNumber.toString().padLeft(2, '0');
+}
+
+/// Preview entry describing a slot that currently holds a file on the drive
+/// and will be cleared/removed during sync.
+class SyncPreviewSlotClear {
+  const SyncPreviewSlotClear({
+    required this.slotNumber,
+    required this.existingFileName,
+    this.isCorrupt = false,
+    this.willArchiveToBackup = true,
+  });
+
+  final int slotNumber;
+  final String existingFileName;
+  final bool isCorrupt;
+  final bool willArchiveToBackup;
+
+  String get formattedSlotNumber => slotNumber.toString().padLeft(2, '0');
+}
+
+/// Structured dry-run summary displayed in the Pre-Sync Preview dialog before
+/// executing a destructive/write sync to a desktop drive or Android SAF volume.
+class SyncPreviewPlan {
+  const SyncPreviewPlan({
+    required this.drivePath,
+    required this.profile,
+    required this.slotsToWrite,
+    required this.slotsToClear,
+    required this.filesToBackup,
+    required this.indexFilesToDelete,
+    this.unchangedSlotCount = 0,
+    this.driveDisplayLabel,
+  });
+
+  final String drivePath;
+  final DeviceProfile profile;
+  final List<SyncPreviewSlotWrite> slotsToWrite;
+  final List<SyncPreviewSlotClear> slotsToClear;
+  final List<String> filesToBackup;
+  final List<String> indexFilesToDelete;
+  final int unchangedSlotCount;
+  final String? driveDisplayLabel;
+
+  /// Whether executing sync will actually write, rename, clear, or archive
+  /// any WAV files on the target drive.
+  bool get hasChanges =>
+      slotsToWrite.isNotEmpty ||
+      slotsToClear.isNotEmpty ||
+      filesToBackup.isNotEmpty;
+
+  /// Number of slots queued for DSP conversion and write.
+  int get convertCount => slotsToWrite
+      .where((item) => item.kind == SyncWriteKind.convertAndWrite)
+      .length;
+
+  /// Number of existing pedal slots queued for rename or dial reorder.
+  int get renameCount => slotsToWrite
+      .where((item) => item.kind == SyncWriteKind.renameOrReorder)
+      .length;
+
+  /// Whether at least one pedal index/cache file (e.g. `FILELIST`) will be deleted.
+  bool get willDeleteIndexFiles => indexFilesToDelete.isNotEmpty;
+}
+
 class _PreparedConversion {
   const _PreparedConversion({
     required this.slot,
@@ -166,6 +261,7 @@ class UsbDriveService {
     WavDecoder? decoder,
     DiagnosticLogger? logger,
     SafBridge? safBridge,
+    DesktopPickerService? desktopPicker,
     bool? isAndroidOverride,
     DateTime Function()? nowProvider,
     Future<List<DetectedDrive>> Function()? driveDetectorOverride,
@@ -179,6 +275,8 @@ class UsbDriveService {
             IrProcessor(logger: logger ?? DiagnosticLogger.instance),
         _decoder = decoder ?? const WavDecoder(),
         _safBridge = safBridge ?? const MethodChannelSafBridge(),
+        _desktopPicker = desktopPicker ??
+            DesktopPickerService(logger: logger ?? DiagnosticLogger.instance),
         _isAndroidOverride = isAndroidOverride,
         _nowProvider = nowProvider ?? DateTime.now,
         _driveDetectorOverride = driveDetectorOverride,
@@ -189,6 +287,7 @@ class UsbDriveService {
   final IrProcessor _processor;
   final WavDecoder _decoder;
   final SafBridge _safBridge;
+  final DesktopPickerService _desktopPicker;
   final bool? _isAndroidOverride;
   final DateTime Function() _nowProvider;
   final Future<List<DetectedDrive>> Function()? _driveDetectorOverride;
@@ -204,6 +303,9 @@ class UsbDriveService {
 
   /// Active SAF bridge (MethodChannel on Android, or injected fake in tests).
   SafBridge get safBridge => _safBridge;
+
+  /// Active desktop native file/folder picker service (Linux/Windows).
+  DesktopPickerService get desktopPicker => _desktopPicker;
 
   /// Whether Android SAF transport and pickers should be used.
   bool get isAndroid => _isAndroidOverride ?? Platform.isAndroid;
@@ -557,9 +659,12 @@ class UsbDriveService {
   }
 
   /// Opens a native folder picker (`ACTION_OPEN_DOCUMENT_TREE` on Android;
-  /// zero-dependency `Process.run` `zenity`/`kdialog` on Linux; PowerShell
-  /// `FolderBrowserDialog` on Windows). Returns `null` if cancelled.
-  Future<String?> pickFolder({String? initialDirectory}) async {
+  /// zero-dependency [DesktopPickerService] `zenity`/`kdialog` on Linux or
+  /// PowerShell `FolderBrowserDialog` on Windows). Returns `null` if cancelled.
+  Future<String?> pickFolder({
+    String? initialDirectory,
+    String? title,
+  }) async {
     if (_folderPickerOverride != null) {
       return _folderPickerOverride(initialDirectory: initialDirectory);
     }
@@ -569,66 +674,18 @@ class UsbDriveService {
       return tree?.uri;
     }
 
-    if (Platform.isLinux) {
-      final zenityArgs = <String>[
-        '--file-selection',
-        '--directory',
-        '--title=Select Pedal USB Drive Folder',
-        if (initialDirectory != null && initialDirectory.isNotEmpty)
-          '--filename=${_ensureTrailingSeparator(initialDirectory, '/')}',
-      ];
-      final zenityResult = await _runPickerCommand('zenity', zenityArgs);
-      if (zenityResult != null) {
-        final selected = zenityResult.trim();
-        return selected.isEmpty ? null : selected;
-      }
-
-      final kdialogArgs = <String>[
-        '--getexistingdirectory',
-        initialDirectory != null && initialDirectory.isNotEmpty
-            ? initialDirectory
-            : (Platform.environment['HOME'] ?? '/'),
-        '--title',
-        'Select Pedal USB Drive Folder',
-      ];
-      final kdialogResult = await _runPickerCommand('kdialog', kdialogArgs);
-      if (kdialogResult != null) {
-        final selected = kdialogResult.trim();
-        return selected.isEmpty ? null : selected;
-      }
-      return null;
-    }
-
-    if (Platform.isWindows) {
-      final escapedInitial = (initialDirectory ?? '').replaceAll("'", "''");
-      final script = '''
-Add-Type -AssemblyName System.Windows.Forms
-\$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-\$dialog.Description = 'Select Pedal USB Drive Folder'
-${escapedInitial.isNotEmpty ? "\$dialog.SelectedPath = '$escapedInitial'" : ''}
-if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-  Write-Output \$dialog.SelectedPath
-}
-''';
-      final result = await _runPickerCommand(
-        'powershell',
-        <String>['-NoProfile', '-Sta', '-Command', script],
-      );
-      if (result != null) {
-        final selected = result.trim();
-        return selected.isEmpty ? null : selected;
-      }
-      return null;
-    }
-
-    return null;
+    return _desktopPicker.pickDirectory(
+      initialDirectory: initialDirectory,
+      title: title ?? 'Select Pedal USB Drive Folder',
+    );
   }
 
   /// Opens a native WAV file picker (`ACTION_OPEN_DOCUMENT` via [SafBridge] on
-  /// Android; `zenity`/`kdialog` on Linux; PowerShell `OpenFileDialog` on Windows).
+  /// Android; [DesktopPickerService] on Linux/Windows).
   Future<List<String>> pickWavFiles({
     bool allowMultiple = true,
     String? initialDirectory,
+    String? title,
     bool? useAndroidSaf,
   }) async {
     if (_wavPickerOverride != null) {
@@ -659,74 +716,196 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
       }
     }
 
-    if (Platform.isLinux) {
-      final zenityArgs = <String>[
-        '--file-selection',
-        '--title=${allowMultiple ? 'Select IR WAV Files' : 'Select IR WAV File'}',
-        '--file-filter=WAV audio files (*.wav *.WAV) | *.wav *.WAV',
-        if (allowMultiple) '--multiple',
-        if (allowMultiple) '--separator=\n',
-        if (initialDirectory != null && initialDirectory.isNotEmpty)
-          '--filename=${_ensureTrailingSeparator(initialDirectory, '/')}',
-      ];
-      final zenityResult = await _runPickerCommand('zenity', zenityArgs);
-      if (zenityResult != null) {
-        return zenityResult
-            .split(RegExp(r'[\r\n]+'))
-            .map((e) => e.trim())
-            .where((e) => e.isNotEmpty)
-            .toList();
-      }
+    return _desktopPicker.pickWavFiles(
+      allowMultiple: allowMultiple,
+      initialDirectory: initialDirectory,
+      title: title,
+    );
+  }
 
-      final kdialogArgs = <String>[
-        '--getopenfilename',
-        initialDirectory != null && initialDirectory.isNotEmpty
-            ? initialDirectory
-            : (Platform.environment['HOME'] ?? '/'),
-        '*.wav *.WAV | WAV audio files',
-        if (allowMultiple) '--multiple',
-        if (allowMultiple) '--separate-output',
-      ];
-      final kdialogResult = await _runPickerCommand('kdialog', kdialogArgs);
-      if (kdialogResult != null) {
-        return kdialogResult
-            .split(RegExp(r'[\r\n]+'))
-            .map((e) => e.trim())
-            .where((e) => e.isNotEmpty)
-            .toList();
-      }
-      return const <String>[];
-    }
-
-    if (Platform.isWindows) {
-      final escapedInitial = (initialDirectory ?? '').replaceAll("'", "''");
-      final multiSelect = allowMultiple ? r'$true' : r'$false';
-      final script = '''
-Add-Type -AssemblyName System.Windows.Forms
-\$dialog = New-Object System.Windows.Forms.OpenFileDialog
-\$dialog.Title = 'Select IR WAV File(s)'
-\$dialog.Filter = 'WAV audio files (*.wav)|*.wav|All files (*.*)|*.*'
-\$dialog.Multiselect = $multiSelect
-${escapedInitial.isNotEmpty ? "\$dialog.InitialDirectory = '$escapedInitial'" : ''}
-if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-  \$dialog.FileNames | ForEach-Object { Write-Output \$_ }
-}
-''';
-      final result = await _runPickerCommand(
-        'powershell',
-        <String>['-NoProfile', '-Sta', '-Command', script],
+  /// Computes a dry-run [SyncPreviewPlan] describing every slot write/rename,
+  /// slot clear, `_baffle_backup/` archive, and index-file deletion (`FILELIST`)
+  /// that [syncToDrive] will perform for [slots] against [drivePath].
+  ///
+  /// Works identically for desktop `dart:io` directories and Android SAF URIs.
+  Future<SyncPreviewPlan> previewSync({
+    required String drivePath,
+    required List<IrSlot> slots,
+    DeviceProfile profile = DeviceProfile.sonicakeSonicIr,
+    String? driveDisplayLabel,
+  }) async {
+    final normalizedPath = _normalizeDirectoryPath(drivePath);
+    if (slots.length != profile.slotCount) {
+      throw ArgumentError.value(
+        slots.length,
+        'slots.length',
+        'Expected ${profile.slotCount} slots for ${profile.name}.',
       );
-      if (result != null) {
-        return result
-            .split(RegExp(r'[\r\n]+'))
-            .map((e) => e.trim())
-            .where((e) => e.isNotEmpty)
-            .toList();
-      }
-      return const <String>[];
     }
 
-    return const <String>[];
+    final currentRootWavNames = <String>[];
+    final indexFilesOnDrive = <String>[];
+
+    if (SafBridge.isSafUri(normalizedPath)) {
+      final List<SafDocumentEntry> entries;
+      try {
+        entries = await _safBridge.listSafTreeChildren(normalizedPath);
+      } catch (e) {
+        throw FileSystemException(
+          'SAF USB drive is disconnected or permission was revoked ($e).',
+          normalizedPath,
+        );
+      }
+      for (final entry in entries) {
+        final name = entry.name;
+        if (name.isEmpty || isIgnoredSystemEntry(name) || entry.isDirectory) {
+          continue;
+        }
+        if (isIndexCacheFile(name, profile)) {
+          indexFilesOnDrive.add(name);
+          continue;
+        }
+        if (name.toLowerCase().endsWith('.wav')) {
+          currentRootWavNames.add(name);
+        }
+      }
+    } else {
+      final driveDir = Directory(normalizedPath);
+      if (!await driveDir.exists()) {
+        throw FileSystemException(
+          'Target drive directory does not exist.',
+          normalizedPath,
+        );
+      }
+      await for (final entity
+          in driveDir.list(recursive: false, followLinks: false)) {
+        final name = IrSlot.extractBaseName(entity.path);
+        if (name.isEmpty || isIgnoredSystemEntry(name) || entity is! File) {
+          continue;
+        }
+        if (isIndexCacheFile(name, profile)) {
+          indexFilesOnDrive.add(name);
+          continue;
+        }
+        if (name.toLowerCase().endsWith('.wav')) {
+          currentRootWavNames.add(name);
+        }
+      }
+    }
+
+    currentRootWavNames.sort((a, b) {
+      final ci = a.toLowerCase().compareTo(b.toLowerCase());
+      return ci != 0 ? ci : a.compareTo(b);
+    });
+    indexFilesOnDrive.sort((a, b) {
+      final ci = a.toLowerCase().compareTo(b.toLowerCase());
+      return ci != 0 ? ci : a.compareTo(b);
+    });
+
+    final rootWavNamesLower = currentRootWavNames
+        .map((name) => name.toLowerCase())
+        .toSet();
+
+    // Map primary root WAVs currently occupying dial slots 1..slotCount.
+    final rootSlotFilesBySlot = <int, String>{};
+    for (final fileName in currentRootWavNames) {
+      final match = _slotPrefixWavPattern.firstMatch(fileName);
+      if (match == null) continue;
+      final slotNum = int.tryParse(match.group(1)!);
+      final rawDisplayName = match.group(2)!.trim();
+      if (slotNum == null ||
+          slotNum < 1 ||
+          slotNum > profile.slotCount ||
+          rawDisplayName.isEmpty) {
+        continue;
+      }
+      rootSlotFilesBySlot.putIfAbsent(slotNum, () => fileName);
+    }
+
+    final preservedExistingNamesLower = <String>{};
+    for (final slot in slots) {
+      if ((slot.status == SlotStatus.onPedal ||
+              slot.status == SlotStatus.renamed) &&
+          slot.existingDriveFileName != null) {
+        final lowerName = slot.existingDriveFileName!.toLowerCase();
+        if (rootWavNamesLower.contains(lowerName)) {
+          preservedExistingNamesLower.add(lowerName);
+        }
+      }
+    }
+
+    final filesToBackup = <String>[];
+    for (final wavName in currentRootWavNames) {
+      if (!preservedExistingNamesLower.contains(wavName.toLowerCase())) {
+        filesToBackup.add(wavName);
+      }
+    }
+
+    final slotsToWrite = <SyncPreviewSlotWrite>[];
+    final slotsToClear = <SyncPreviewSlotClear>[];
+    int unchangedSlotCount = 0;
+
+    for (final slot in slots) {
+      if (slot.status == SlotStatus.pendingConvert) {
+        final targetName = slot.targetFileName(profile)!;
+        slotsToWrite.add(
+          SyncPreviewSlotWrite(
+            slotNumber: slot.slotNumber,
+            targetFileName: targetName,
+            targetByteSize: profile.expectedWavByteSize,
+            sampleLength: profile.sampleLength,
+            kind: SyncWriteKind.convertAndWrite,
+            sourceFileName: slot.sourceFilePath != null
+                ? IrSlot.extractBaseName(slot.sourceFilePath!)
+                : null,
+          ),
+        );
+      } else if (slot.status == SlotStatus.onPedal ||
+          slot.status == SlotStatus.renamed) {
+        final targetName = slot.targetFileName(profile)!;
+        final existingName = slot.existingDriveFileName;
+        if (existingName != null && existingName == targetName) {
+          unchangedSlotCount++;
+        } else {
+          slotsToWrite.add(
+            SyncPreviewSlotWrite(
+              slotNumber: slot.slotNumber,
+              targetFileName: targetName,
+              targetByteSize:
+                  slot.existingFileSizeBytes ?? profile.expectedWavByteSize,
+              sampleLength: profile.sampleLength,
+              kind: SyncWriteKind.renameOrReorder,
+              previousFileName: existingName,
+            ),
+          );
+        }
+      } else {
+        final existingAtSlot = rootSlotFilesBySlot[slot.slotNumber];
+        if (existingAtSlot != null) {
+          final willArchive = !preservedExistingNamesLower
+              .contains(existingAtSlot.toLowerCase());
+          slotsToClear.add(
+            SyncPreviewSlotClear(
+              slotNumber: slot.slotNumber,
+              existingFileName: existingAtSlot,
+              isCorrupt: slot.status == SlotStatus.corrupt,
+              willArchiveToBackup: willArchive,
+            ),
+          );
+        }
+      }
+    }
+
+    return SyncPreviewPlan(
+      drivePath: normalizedPath,
+      driveDisplayLabel: driveDisplayLabel,
+      profile: profile,
+      slotsToWrite: slotsToWrite,
+      slotsToClear: slotsToClear,
+      filesToBackup: filesToBackup,
+      indexFilesToDelete: indexFilesOnDrive,
+      unchangedSlotCount: unchangedSlotCount,
+    );
   }
 
   /// Scans top-level entries on [drivePath], mapping `"01 "`..`"11 "` WAVs to
@@ -1831,21 +2010,6 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     return false;
   }
 
-  Future<String?> _runPickerCommand(
-    String executable,
-    List<String> arguments,
-  ) async {
-    try {
-      final result = await Process.run(executable, arguments);
-      if (result.exitCode == 0) {
-        return result.stdout.toString();
-      }
-      return null;
-    } on ProcessException {
-      return null;
-    }
-  }
-
   static String _formatBackupTimestamp(DateTime now) {
     return '${now.year.toString().padLeft(4, '0')}'
         '${now.month.toString().padLeft(2, '0')}'
@@ -1941,10 +2105,6 @@ if (\$dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         ? '\\'
         : Platform.pathSeparator;
     return '$dir$sep$child';
-  }
-
-  static String _ensureTrailingSeparator(String dir, String sep) {
-    return dir.endsWith(sep) ? dir : '$dir$sep';
   }
 }
 

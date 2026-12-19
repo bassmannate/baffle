@@ -7,12 +7,14 @@ import '../core/app_info.dart';
 import '../dsp/ir_processor.dart';
 import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
+import '../services/desktop_picker_service.dart';
 import '../services/diagnostic_logger.dart';
 import '../services/rig_bank_service.dart';
 import '../services/saf_bridge.dart';
 import '../services/usb_drive_service.dart';
 import 'about_dialog.dart';
 import 'rig_bank_dialog.dart';
+import 'sync_preview_dialog.dart';
 import 'widgets/dsp_control_bar.dart';
 import 'widgets/slot_tile.dart';
 
@@ -67,6 +69,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   bool _isDetectingDrives = false;
   bool _isPollingDrives = false;
   bool _isScanning = false;
+  bool _isPreparingSync = false;
   bool _isSyncing = false;
   String? _syncProgressMessage;
   double? _syncProgressValue;
@@ -74,9 +77,11 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   String? _errorBannerMessage;
   SyncResult? _lastSyncResult;
 
-  bool get _isBusy => _isScanning || _isSyncing;
+  bool get _isBusy => _isScanning || _isPreparingSync || _isSyncing;
 
   bool get _isAndroid => widget.isAndroidOverride ?? _driveService.isAndroid;
+
+  bool get _isDesktop => !_isAndroid && _driveService.desktopPicker.isSupported;
 
   @override
   void initState() {
@@ -245,19 +250,40 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       return;
     }
     final initial = _pathController.text.trim();
-    final picked = await _driveService.pickFolder(
-      initialDirectory: initial.isNotEmpty ? initial : null,
-    );
+    final String? picked;
+    try {
+      picked = await _driveService.pickFolder(
+        initialDirectory: initial.isNotEmpty ? initial : null,
+        title: 'Select Pedal USB Drive or Staging Folder',
+      );
+    } on DesktopPickerException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = e.message;
+      });
+      return;
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = 'Could not open folder picker: $e';
+      });
+      return;
+    }
     if (!mounted || picked == null || picked.isEmpty) {
       return;
     }
+    final selectedPath = picked;
     _driveStateEpoch++;
-    _logger.info(LogCategory.usb, 'Selected drive folder manually: "$picked"');
+    _logger.info(
+      LogCategory.usb,
+      'Selected drive folder manually: "$selectedPath"',
+    );
     setState(() {
-      _pathController.text = picked;
-      _selectedDrivePath = _detectedDrives.any((d) => d.path == picked)
-          ? picked
+      _pathController.text = selectedPath;
+      _selectedDrivePath = _detectedDrives.any((d) => d.path == selectedPath)
+          ? selectedPath
           : null;
+      _statusBannerMessage = null;
       _errorBannerMessage = null;
     });
     await _scanDrive();
@@ -387,8 +413,15 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     try {
       files = await _driveService.pickWavFiles(
         allowMultiple: false,
+        title: 'Select IR WAV for Slot ${_slots[slotIndex].formattedSlotNumber}',
         useAndroidSaf: _isAndroid,
       );
+    } on DesktopPickerException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = e.message;
+      });
+      return;
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -414,17 +447,57 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         status: SlotStatus.pendingConvert,
         errorMessage: null,
       );
+      _statusBannerMessage = null;
       _errorBannerMessage = null;
     });
   }
 
   Future<void> _batchImportWavs() async {
+    final hasEmptySlot = _slots.any((s) => s.isEmpty);
+    bool replaceFromStart = false;
+
+    if (!hasEmptySlot) {
+      final replaceConfirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          key: const ValueKey<String>('slots_full_dialog'),
+          title: Text('All ${_selectedProfile.slotCount} Slots Are Full'),
+          content: Text(
+            'All ${_selectedProfile.slotCount} dial slots are currently occupied. '
+            'Clear a slot, use a slot\'s Replace WAV button, or pick WAVs to replace slots starting from Slot 01.',
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const ValueKey<String>('slots_full_replace_button'),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Replace from Slot 01'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || replaceConfirmed != true) {
+        return;
+      }
+      replaceFromStart = true;
+    }
+
     final List<String> files;
     try {
       files = await _driveService.pickWavFiles(
         allowMultiple: true,
+        title: 'Add IR WAV Files',
         useAndroidSaf: _isAndroid,
       );
+    } on DesktopPickerException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = e.message;
+      });
+      return;
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -436,20 +509,121 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       return;
     }
 
+    _applyImportedWavList(
+      files,
+      replaceAll: replaceFromStart,
+      sourceDescription: 'WAV selection',
+    );
+  }
+
+  Future<void> _importFolderWavs() async {
+    final String? folderPath;
+    try {
+      folderPath = await _driveService.pickFolder(
+        title: 'Import IR WAVs from Folder',
+      );
+    } on DesktopPickerException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = e.message;
+      });
+      return;
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = 'Could not open folder picker: $e';
+      });
+      return;
+    }
+
+    if (!mounted || folderPath == null || folderPath.isEmpty) {
+      return;
+    }
+
+    setState(() {
+      _isScanning = true;
+      _errorBannerMessage = null;
+    });
+
+    final List<String> wavFiles;
+    try {
+      wavFiles = await _driveService.desktopPicker.listWavFilesInDirectory(
+        folderPath,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isScanning = false;
+        _errorBannerMessage = 'Could not scan folder "$folderPath": $e';
+      });
+      return;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _isScanning = false;
+    });
+    if (wavFiles.isEmpty) {
+      setState(() {
+        _statusBannerMessage = 'No .wav files found in "$folderPath".';
+        _errorBannerMessage = null;
+      });
+      return;
+    }
+
+    final emptyCount = _slots.where((s) => s.isEmpty).length;
+    final occupiedCount = _slots.length - emptyCount;
+    bool replaceAll = false;
+
+    if (occupiedCount > 0) {
+      final mode = await showDialog<_FolderImportMode>(
+        context: context,
+        builder: (dialogContext) => _ImportFolderDialog(
+          folderPath: folderPath!,
+          wavFiles: wavFiles,
+          emptySlotCount: emptyCount,
+          occupiedSlotCount: occupiedCount,
+          totalSlotCount: _selectedProfile.slotCount,
+        ),
+      );
+      if (!mounted || mode == null) {
+        return;
+      }
+      replaceAll = mode == _FolderImportMode.replaceAll;
+    }
+
+    _applyImportedWavList(
+      wavFiles,
+      replaceAll: replaceAll,
+      sourceDescription: 'folder "${IrSlot.extractBaseName(folderPath)}"',
+    );
+  }
+
+  void _applyImportedWavList(
+    List<String> files, {
+    required bool replaceAll,
+    required String sourceDescription,
+  }) {
     int assignedCount = 0;
     int skippedCount = 0;
-    final updated = List<IrSlot>.from(_slots);
+    final updated = replaceAll
+        ? _createEmptySlots(_selectedProfile.slotCount)
+        : List<IrSlot>.from(_slots);
 
     for (final filePath in files) {
-      final emptyIdx = updated.indexWhere((s) => s.isEmpty);
-      if (emptyIdx == -1) {
+      final targetIdx = replaceAll
+          ? (assignedCount < updated.length ? assignedCount : -1)
+          : updated.indexWhere((s) => s.isEmpty);
+      if (targetIdx == -1) {
         skippedCount++;
         continue;
       }
       final cleanName = IrSlot.sanitizeFromFilePath(filePath);
-      updated[emptyIdx] = updated[emptyIdx].copyWith(
+      updated[targetIdx] = updated[targetIdx].copyWith(
         displayName: cleanName,
         sourceFilePath: filePath,
+        existingDriveFileName: null,
+        existingFileSizeBytes: null,
         status: SlotStatus.pendingConvert,
         errorMessage: null,
       );
@@ -458,19 +632,21 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
 
     _logger.info(
       LogCategory.app,
-      'Batch imported $assignedCount WAV file(s)'
-      '${skippedCount > 0 ? ' ($skippedCount skipped: all slots occupied)' : ''}.',
+      'Imported $assignedCount WAV file(s) from $sourceDescription'
+      '${replaceAll ? ' (replaced slots)' : ''}'
+      '${skippedCount > 0 ? ' ($skippedCount skipped: slot limit reached)' : ''}.',
     );
     if (skippedCount > 0) {
       _logger.warn(
         LogCategory.app,
-        'Skipped $skippedCount WAV file(s) during batch import because all '
+        'Skipped $skippedCount WAV file(s) during import because all '
         '${_selectedProfile.slotCount} slots are occupied.',
       );
     }
 
     setState(() {
       _slots = updated;
+      _statusBannerMessage = null;
       if (skippedCount > 0) {
         _errorBannerMessage =
             'Imported $assignedCount WAV(s). $skippedCount file(s) were skipped because all ${_selectedProfile.slotCount} slots are occupied.';
@@ -626,6 +802,18 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     );
   }
 
+  String? _resolveDriveDisplayLabel(String drivePath) {
+    if (_savedSafTree != null && _savedSafTree!.uri == drivePath) {
+      return '${_savedSafTree!.displayName} (SAF)';
+    }
+    for (final drive in _detectedDrives) {
+      if (drive.path == drivePath) {
+        return drive.label;
+      }
+    }
+    return null;
+  }
+
   Future<void> _syncToPedal() async {
     final drivePath = _pathController.text.trim();
     if (drivePath.isEmpty) {
@@ -633,6 +821,59 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         _errorBannerMessage =
             'Select or enter a SonicIR USB drive folder path before syncing.';
       });
+      return;
+    }
+
+    setState(() {
+      _isPreparingSync = true;
+      _statusBannerMessage = null;
+      _errorBannerMessage = null;
+    });
+
+    final SyncPreviewPlan previewPlan;
+    try {
+      previewPlan = await _driveService.previewSync(
+        drivePath: drivePath,
+        slots: _slots,
+        profile: _selectedProfile,
+        driveDisplayLabel: _resolveDriveDisplayLabel(drivePath),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isPreparingSync = false;
+        _errorBannerMessage = 'Could not prepare sync preview: $e';
+      });
+      return;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _isPreparingSync = false;
+    });
+
+    if (!previewPlan.hasChanges) {
+      _logger.info(
+        LogCategory.sync,
+        'Sync skipped on "$drivePath": nothing to sync.',
+      );
+      setState(() {
+        _statusBannerMessage =
+            'Nothing to sync — all slots match the target drive.';
+        _errorBannerMessage = null;
+      });
+      return;
+    }
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => SyncPreviewDialog(plan: previewPlan),
+    );
+    if (!mounted || confirmed != true) {
+      _logger.info(
+        LogCategory.sync,
+        'Sync to "$drivePath" cancelled by user in preview dialog.',
+      );
       return;
     }
 
@@ -646,6 +887,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       _isSyncing = true;
       _syncProgressMessage = 'Preparing batch conversion...';
       _syncProgressValue = 0.05;
+      _statusBannerMessage = null;
       _errorBannerMessage = null;
     });
 
@@ -803,19 +1045,21 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
             fadeOutEnabled: _fadeOutEnabled,
             fadeOutSamples: _fadeOutSamples,
             isBusy: _isBusy,
+            isDesktop: _isDesktop,
             onOptionsChanged: (next) => setState(() => _dspOptions = next),
             onFadeOutEnabledChanged: (enabled) =>
                 setState(() => _fadeOutEnabled = enabled),
             onFadeOutSamplesChanged: (samples) =>
                 setState(() => _fadeOutSamples = samples),
             onBatchImport: _batchImportWavs,
+            onImportFolder: _isDesktop ? _importFolderWavs : null,
           ),
           if (_isSyncing && _syncProgressValue != null)
             LinearProgressIndicator(
               value: _syncProgressValue,
               minHeight: 3,
             )
-          else if (_isScanning)
+          else if (_isScanning || _isPreparingSync)
             const LinearProgressIndicator(minHeight: 3),
 
           if (_isSyncing && _syncProgressMessage != null)
@@ -834,7 +1078,9 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
           if (_statusBannerMessage != null)
             _buildAlertBanner(
               key: const ValueKey<String>('status_banner'),
-              icon: Icons.usb_off,
+              icon: _statusBannerMessage!.toLowerCase().contains('disconnect')
+                  ? Icons.usb_off
+                  : Icons.info_outline,
               color: scheme.secondary,
               title: _statusBannerMessage!,
               onDismiss: () => setState(() => _statusBannerMessage = null),
@@ -1156,12 +1402,13 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                 ),
               ),
 
-              OutlinedButton.icon(
-                key: const ValueKey<String>('browse_folder_button'),
-                onPressed: _isBusy ? null : _browseFolder,
-                icon: const Icon(Icons.folder_open, size: 17),
-                label: const Text('Browse Folder'),
-              ),
+              if (_isDesktop)
+                OutlinedButton.icon(
+                  key: const ValueKey<String>('browse_folder_button'),
+                  onPressed: _isBusy ? null : _browseFolder,
+                  icon: const Icon(Icons.folder_open, size: 17),
+                  label: const Text('Browse Folder...'),
+                ),
 
               OutlinedButton.icon(
                 key: const ValueKey<String>('scan_drive_button'),
@@ -1559,6 +1806,121 @@ class _RenameSlotDialogState extends State<_RenameSlotDialog> {
           key: const ValueKey<String>('rename_dialog_save'),
           onPressed: () => Navigator.of(context).pop(_controller.text),
           child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+enum _FolderImportMode {
+  fillEmpty,
+  replaceAll,
+}
+
+class _ImportFolderDialog extends StatelessWidget {
+  const _ImportFolderDialog({
+    required this.folderPath,
+    required this.wavFiles,
+    required this.emptySlotCount,
+    required this.occupiedSlotCount,
+    required this.totalSlotCount,
+  });
+
+  final String folderPath;
+  final List<String> wavFiles;
+  final int emptySlotCount;
+  final int occupiedSlotCount;
+  final int totalSlotCount;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final folderName = IrSlot.extractBaseName(folderPath);
+    final previewFiles = wavFiles.take(8).toList();
+    final remainingCount = wavFiles.length - previewFiles.length;
+
+    return AlertDialog(
+      key: const ValueKey<String>('import_folder_dialog'),
+      title: Text(
+        'Import WAVs from "${folderName.isNotEmpty ? folderName : folderPath}"',
+      ),
+      content: SizedBox(
+        width: 440,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              'Found ${wavFiles.length} WAV file(s) in sorted order. '
+              'Currently $occupiedSlotCount/$totalSlotCount slot(s) occupied '
+              '($emptySlotCount empty).',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onSurface,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0xFF12151D),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: scheme.outlineVariant.withValues(alpha: 0.35),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  ...previewFiles.map(
+                    (p) => Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 1.5),
+                      child: Text(
+                        IrSlot.extractBaseName(p),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (remainingCount > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        '+ $remainingCount more WAV file(s)...',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.primary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          key: const ValueKey<String>('import_folder_cancel_button'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        if (emptySlotCount > 0)
+          OutlinedButton(
+            key: const ValueKey<String>('import_folder_fill_empty_button'),
+            onPressed: () =>
+                Navigator.of(context).pop(_FolderImportMode.fillEmpty),
+            child: Text('Fill Empty ($emptySlotCount)'),
+          ),
+        FilledButton(
+          key: const ValueKey<String>('import_folder_replace_all_button'),
+          onPressed: () =>
+              Navigator.of(context).pop(_FolderImportMode.replaceAll),
+          child: const Text('Replace All Slots'),
         ),
       ],
     );

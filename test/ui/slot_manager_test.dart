@@ -104,7 +104,9 @@ void main() {
 
     expect(find.text('Baffle'), findsOneWidget);
     expect(find.text('Sonicake SonicIR'), findsOneWidget);
-    expect(find.text('Batch Import WAVs'), findsOneWidget);
+    expect(find.text('Add WAVs...'), findsOneWidget);
+    expect(find.text('Import Folder...'), findsOneWidget);
+    expect(find.text('Browse Folder...'), findsOneWidget);
     expect(find.text('Sync to Pedal'), findsOneWidget);
 
     // Verify all 11 dial slot badges are rendered (scrolling down for lower slots)
@@ -205,8 +207,17 @@ void main() {
     expect(find.text('NewMetal'), findsOneWidget);
     expect(find.text('Ready'), findsOneWidget);
 
-    // Sync to Pedal (real dart:io I/O + DSP conversion runs inside tester.runAsync)
+    // Sync to Pedal opens pre-sync preview dialog first; confirm to execute sync
     await tester.tap(find.byKey(const ValueKey<String>('sync_to_pedal_button')));
+    await pumpUntilIoIdle(tester);
+
+    expect(
+      find.byKey(const ValueKey<String>('sync_preview_dialog')),
+      findsOneWidget,
+    );
+    await tester.tap(
+      find.byKey(const ValueKey<String>('sync_preview_confirm_button')),
+    );
     await pumpUntilIoIdle(tester);
 
     // Post-sync confirmation dialog checks
@@ -383,12 +394,16 @@ void main() {
     );
     await pumpUntilIoIdle(tester);
 
-    // Compact Android SAF control bar is shown with pairing button
+    // Compact Android SAF control bar is shown with pairing button, while
+    // desktop-only picker controls remain hidden on Android
     expect(
       find.byKey(const ValueKey<String>('android_saf_control_bar')),
       findsOneWidget,
     );
     expect(find.text('Select SonicIR USB Drive (SAF)'), findsOneWidget);
+    expect(find.text('Batch Import WAVs'), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('browse_folder_button')), findsNothing);
+    expect(find.byKey(const ValueKey<String>('import_folder_button')), findsNothing);
 
     // Tap Select SonicIR USB Drive (SAF) -> pairs, scans, and shows status + Change/Disconnect buttons
     await tester.tap(find.byKey(const ValueKey<String>('saf_select_drive_button')));
