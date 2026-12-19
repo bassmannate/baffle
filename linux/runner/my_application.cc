@@ -10,9 +10,58 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  FlMethodChannel* file_drop_channel;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+// Handles GTK3 "text/uri-list" drops on the Flutter view and forwards resolved
+// local filesystem paths to Dart over the "baffle/file_drop" MethodChannel.
+static void drag_data_received_cb(GtkWidget* widget,
+                                  GdkDragContext* context,
+                                  gint x,
+                                  gint y,
+                                  GtkSelectionData* data,
+                                  guint info,
+                                  guint time,
+                                  gpointer user_data) {
+  (void)widget;
+  (void)x;
+  (void)y;
+  (void)info;
+
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (data == nullptr) {
+    gtk_drag_finish(context, FALSE, FALSE, time);
+    return;
+  }
+
+  gchar** uris = gtk_selection_data_get_uris(data);
+  if (uris == nullptr) {
+    gtk_drag_finish(context, FALSE, FALSE, time);
+    return;
+  }
+
+  g_autoptr(FlValue) paths = fl_value_new_list();
+  for (gsize i = 0; uris[i] != nullptr; ++i) {
+    gchar* local_path = g_filename_from_uri(uris[i], nullptr, nullptr);
+    if (local_path != nullptr) {
+      if (local_path[0] != '\0' && g_utf8_validate(local_path, -1, nullptr)) {
+        fl_value_append_take(paths, fl_value_new_string(local_path));
+      }
+      g_free(local_path);
+    }
+  }
+  g_strfreev(uris);
+
+  const gboolean success = fl_value_get_length(paths) > 0;
+  gtk_drag_finish(context, success, FALSE, time);
+
+  if (success && self->file_drop_channel != nullptr) {
+    fl_method_channel_invoke_method(self->file_drop_channel, "onFilesDropped",
+                                    paths, nullptr, nullptr, nullptr);
+  }
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -75,6 +124,24 @@ static void my_application_activate(GApplication* application) {
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
 
+  // Register zero-dependency desktop drag-and-drop channel ("baffle/file_drop")
+  // and enable GTK3 "text/uri-list" drops on the Flutter content view.
+  FlEngine* engine = fl_view_get_engine(view);
+  FlBinaryMessenger* messenger = fl_engine_get_binary_messenger(engine);
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  g_clear_object(&self->file_drop_channel);
+  self->file_drop_channel = fl_method_channel_new(
+      messenger, "baffle/file_drop", FL_METHOD_CODEC(codec));
+
+  static char kUriListTarget[] = "text/uri-list";
+  static const GtkTargetEntry targets[] = {
+      {kUriListTarget, 0, 0},
+  };
+  gtk_drag_dest_set(GTK_WIDGET(view), GTK_DEST_DEFAULT_ALL, targets, 1,
+                    GDK_ACTION_COPY);
+  g_signal_connect(view, "drag-data-received",
+                   G_CALLBACK(drag_data_received_cb), self);
+
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }
 
@@ -121,6 +188,7 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  g_clear_object(&self->file_drop_channel);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
 
@@ -133,7 +201,9 @@ static void my_application_class_init(MyApplicationClass* klass) {
   G_OBJECT_CLASS(klass)->dispose = my_application_dispose;
 }
 
-static void my_application_init(MyApplication* self) {}
+static void my_application_init(MyApplication* self) {
+  self->file_drop_channel = nullptr;
+}
 
 MyApplication* my_application_new() {
   // Set the program name to the application ID, which helps various systems

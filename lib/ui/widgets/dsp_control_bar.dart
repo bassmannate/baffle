@@ -298,24 +298,45 @@ class DspControlBar extends StatelessWidget {
 
           // WAV import action buttons (desktop: Add WAVs... & Import Folder...;
           // Android: Batch Import WAVs via SAF)
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              FilledButton.tonalIcon(
-                key: const ValueKey<String>('batch_import_button'),
-                onPressed: isBusy ? null : onBatchImport,
-                icon: const Icon(Icons.playlist_add, size: 18),
-                label: Text(isDesktop ? 'Add WAVs...' : 'Batch Import WAVs'),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  FilledButton.tonalIcon(
+                    key: const ValueKey<String>('batch_import_button'),
+                    onPressed: isBusy ? null : onBatchImport,
+                    icon: const Icon(Icons.playlist_add, size: 18),
+                    label: Text(
+                      isDesktop ? 'Add WAVs...' : 'Batch Import WAVs',
+                    ),
+                  ),
+                  if (isDesktop && onImportFolder != null)
+                    OutlinedButton.icon(
+                      key: const ValueKey<String>('import_folder_button'),
+                      onPressed: isBusy ? null : onImportFolder,
+                      icon: const Icon(
+                        Icons.drive_folder_upload_outlined,
+                        size: 18,
+                      ),
+                      label: const Text('Import Folder...'),
+                    ),
+                ],
               ),
-              if (isDesktop && onImportFolder != null)
-                OutlinedButton.icon(
-                  key: const ValueKey<String>('import_folder_button'),
-                  onPressed: isBusy ? null : onImportFolder,
-                  icon: const Icon(Icons.drive_folder_upload_outlined, size: 18),
-                  label: const Text('Import Folder...'),
+              if (isDesktop) ...<Widget>[
+                const SizedBox(height: 4),
+                Text(
+                  'Tip: Drop .wav files or folders anywhere on this window',
+                  key: const ValueKey<String>('desktop_drop_hint'),
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
+                  ),
                 ),
+              ],
             ],
           ),
         ],

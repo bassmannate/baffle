@@ -9,6 +9,7 @@ import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
 import '../services/desktop_picker_service.dart';
 import '../services/diagnostic_logger.dart';
+import '../services/file_drop_service.dart';
 import '../services/rig_bank_service.dart';
 import '../services/saf_bridge.dart';
 import '../services/usb_drive_service.dart';
@@ -18,6 +19,9 @@ import 'sync_preview_dialog.dart';
 import 'widgets/dsp_control_bar.dart';
 import 'widgets/slot_tile.dart';
 
+/// Injectable filesystem check resolving whether [path] refers to a directory.
+typedef DirectoryCheck = Future<bool> Function(String path);
+
 /// Main desktop studio workspace for inspecting, configuring, reordering, and
 /// syncing Sonicake SonicIR 11-slot Impulse Response banks.
 class SlotManagerScreen extends StatefulWidget {
@@ -25,6 +29,8 @@ class SlotManagerScreen extends StatefulWidget {
     super.key,
     this.driveService,
     this.rigBankService,
+    this.fileDropService,
+    this.directoryCheckOverride,
     this.logger,
     this.logExportDirectoryOverride,
     this.enableDrivePolling = true,
@@ -33,6 +39,8 @@ class SlotManagerScreen extends StatefulWidget {
 
   final UsbDriveService? driveService;
   final RigBankService? rigBankService;
+  final FileDropService? fileDropService;
+  final DirectoryCheck? directoryCheckOverride;
   final DiagnosticLogger? logger;
   final Directory? logExportDirectoryOverride;
   final bool enableDrivePolling;
@@ -48,7 +56,12 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   late final DiagnosticLogger _logger;
   late final UsbDriveService _driveService;
   late final RigBankService _rigBankService;
+  late final DirectoryCheck _directoryCheck;
   late final TextEditingController _pathController;
+  FileDropService? _fileDropService;
+  StreamSubscription<List<String>>? _fileDropSubscription;
+  bool _ownsFileDropService = false;
+  bool _isHandlingDrop = false;
   Timer? _drivePollTimer;
 
   DeviceProfile _selectedProfile = DeviceProfile.defaultProfile;
@@ -97,8 +110,18 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
           logger: _logger,
           safBridge: _driveService.safBridge,
         );
+    _directoryCheck =
+        widget.directoryCheckOverride ?? FileSystemEntity.isDirectory;
     _pathController = TextEditingController();
     _slots = _createEmptySlots(_selectedProfile.slotCount);
+    if (_isDesktop) {
+      _ownsFileDropService = widget.fileDropService == null;
+      _fileDropService =
+          widget.fileDropService ?? FileDropService(logger: _logger);
+      _fileDropSubscription = _fileDropService!.listen((paths) {
+        unawaited(_handleDroppedPaths(paths));
+      });
+    }
     _logger.info(
       LogCategory.app,
       '${AppInfo.appName} v${AppInfo.appVersion} ready on '
@@ -116,6 +139,11 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   @override
   void dispose() {
     _drivePollTimer?.cancel();
+    _fileDropSubscription?.cancel();
+    _fileDropSubscription = null;
+    if (_ownsFileDropService) {
+      _fileDropService?.dispose();
+    }
     _pathController.dispose();
     super.dispose();
   }
@@ -452,34 +480,272 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     });
   }
 
+  Future<bool> _confirmReplaceWhenSlotsFull({String? message}) async {
+    final replaceConfirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey<String>('slots_full_dialog'),
+        title: Text('All ${_selectedProfile.slotCount} Slots Are Full'),
+        content: Text(
+          message ??
+              'All ${_selectedProfile.slotCount} dial slots are currently occupied. '
+                  'Clear a slot, use a slot\'s Replace WAV button, or pick WAVs to replace slots starting from Slot 01.',
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const ValueKey<String>('slots_full_replace_button'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Replace from Slot 01'),
+          ),
+        ],
+      ),
+    );
+    return replaceConfirmed == true;
+  }
+
+  void _showDropSnackBar(String message, {Key? key}) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          key: key,
+          content: Text(message),
+          duration: const Duration(seconds: 3),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+  }
+
+  Future<void> _handleDroppedPaths(List<String> droppedPaths) async {
+    if (!mounted || !_isDesktop || droppedPaths.isEmpty) {
+      return;
+    }
+
+    if (ModalRoute.of(context)?.isCurrent == false) {
+      _logger.info(
+        LogCategory.app,
+        'Ignored ${droppedPaths.length} dropped item(s) while a modal dialog is open.',
+      );
+      _showDropSnackBar(
+        'Close the open dialog before dropping WAV files or folders.',
+        key: const ValueKey<String>('drop_modal_blocked_snackbar'),
+      );
+      return;
+    }
+
+    if (_isBusy || _isHandlingDrop) {
+      _logger.info(
+        LogCategory.app,
+        'Ignored ${droppedPaths.length} dropped item(s) while busy.',
+      );
+      _showDropSnackBar(
+        'Please wait for the current operation to finish before dropping files.',
+      );
+      return;
+    }
+
+    _isHandlingDrop = true;
+    bool startedDirectoryScan = false;
+    try {
+      final droppedDirectories = <String>[];
+      final resolvedWavFiles = <String>[];
+      final seenWavPaths = <String>{};
+      int regularWavFileCount = 0;
+      int ignoredNonWavCount = 0;
+      String? firstFolderScanError;
+
+      for (final rawPath in droppedPaths) {
+        final path = rawPath.trim();
+        if (path.isEmpty) {
+          continue;
+        }
+
+        bool isDirectory = false;
+        try {
+          isDirectory = await _directoryCheck(path);
+        } catch (_) {
+          isDirectory = false;
+        }
+
+        if (isDirectory) {
+          if (!startedDirectoryScan && mounted) {
+            startedDirectoryScan = true;
+            setState(() {
+              _isScanning = true;
+              _errorBannerMessage = null;
+            });
+          }
+          droppedDirectories.add(path);
+          try {
+            final folderWavs = await _driveService.desktopPicker
+                .listWavFilesInDirectory(path);
+            for (final wav in folderWavs) {
+              if (seenWavPaths.add(wav)) {
+                resolvedWavFiles.add(wav);
+              }
+            }
+          } catch (e) {
+            _logger.error(
+              LogCategory.app,
+              'Could not scan dropped folder "$path": $e',
+            );
+            firstFolderScanError ??= 'Could not scan folder "$path": $e';
+          }
+        } else {
+          final baseName = IrSlot.extractBaseName(path);
+          if (baseName.isNotEmpty &&
+              !baseName.startsWith('._') &&
+              baseName.toLowerCase().endsWith('.wav')) {
+            regularWavFileCount++;
+            if (seenWavPaths.add(path)) {
+              resolvedWavFiles.add(path);
+            }
+          } else {
+            ignoredNonWavCount++;
+          }
+        }
+      }
+
+      if (startedDirectoryScan && mounted) {
+        startedDirectoryScan = false;
+        setState(() {
+          _isScanning = false;
+        });
+      }
+
+      if (!mounted) return;
+      if (ModalRoute.of(context)?.isCurrent == false) {
+        _logger.info(
+          LogCategory.app,
+          'Cancelled dropped file import because a modal dialog is open.',
+        );
+        _showDropSnackBar(
+          'Close the open dialog before dropping WAV files or folders.',
+          key: const ValueKey<String>('drop_modal_blocked_snackbar'),
+        );
+        return;
+      }
+
+      if (ignoredNonWavCount > 0) {
+        _logger.info(
+          LogCategory.app,
+          'Skipped $ignoredNonWavCount non-WAV item(s) in desktop drop.',
+        );
+      }
+
+      if (resolvedWavFiles.isEmpty) {
+        if (firstFolderScanError != null) {
+          setState(() {
+            _errorBannerMessage = firstFolderScanError;
+          });
+          return;
+        }
+        if (ignoredNonWavCount > 0) {
+          _showDropSnackBar(
+            'Skipped $ignoredNonWavCount non-WAV item(s) — drop .wav files or folders containing .wav files.',
+            key: const ValueKey<String>('drop_ignored_files_snackbar'),
+          );
+          return;
+        }
+        if (droppedDirectories.isNotEmpty) {
+          final folderTarget = droppedDirectories.length == 1
+              ? '"${droppedDirectories.first}"'
+              : 'dropped folders';
+          setState(() {
+            _statusBannerMessage = 'No .wav files found in $folderTarget.';
+            _errorBannerMessage = null;
+          });
+        }
+        return;
+      }
+
+      final isPureSingleFolderDrop = droppedDirectories.length == 1 &&
+          regularWavFileCount == 0 &&
+          ignoredNonWavCount == 0;
+
+      int assignedCount;
+      if (isPureSingleFolderDrop) {
+        final folderPath = droppedDirectories.first;
+        final emptyCount = _slots.where((s) => s.isEmpty).length;
+        final occupiedCount = _slots.length - emptyCount;
+        bool replaceAll = false;
+
+        if (occupiedCount > 0) {
+          final mode = await showDialog<_FolderImportMode>(
+            context: context,
+            builder: (dialogContext) => _ImportFolderDialog(
+              folderPath: folderPath,
+              wavFiles: resolvedWavFiles,
+              emptySlotCount: emptyCount,
+              occupiedSlotCount: occupiedCount,
+              totalSlotCount: _selectedProfile.slotCount,
+            ),
+          );
+          if (!mounted || mode == null) {
+            return;
+          }
+          replaceAll = mode == _FolderImportMode.replaceAll;
+        }
+
+        assignedCount = _applyImportedWavList(
+          resolvedWavFiles,
+          replaceAll: replaceAll,
+          sourceDescription:
+              'dropped folder "${IrSlot.extractBaseName(folderPath)}"',
+        );
+      } else {
+        final hasEmptySlot = _slots.any((s) => s.isEmpty);
+        bool replaceFromStart = false;
+
+        if (!hasEmptySlot) {
+          final confirmed = await _confirmReplaceWhenSlotsFull(
+            message:
+                'All ${_selectedProfile.slotCount} dial slots are currently occupied. '
+                'Replace slots starting from Slot 01 with the ${resolvedWavFiles.length} dropped WAV file(s)?',
+          );
+          if (!mounted || !confirmed) {
+            return;
+          }
+          replaceFromStart = true;
+        }
+
+        assignedCount = _applyImportedWavList(
+          resolvedWavFiles,
+          replaceAll: replaceFromStart,
+          sourceDescription: 'drag-and-drop',
+        );
+      }
+
+      if (ignoredNonWavCount > 0) {
+        _showDropSnackBar(
+          'Imported $assignedCount WAV file(s); skipped $ignoredNonWavCount non-WAV item(s).',
+          key: const ValueKey<String>('drop_ignored_files_snackbar'),
+        );
+      }
+    } finally {
+      _isHandlingDrop = false;
+      if (startedDirectoryScan && mounted) {
+        setState(() {
+          _isScanning = false;
+        });
+      }
+    }
+  }
+
   Future<void> _batchImportWavs() async {
     final hasEmptySlot = _slots.any((s) => s.isEmpty);
     bool replaceFromStart = false;
 
     if (!hasEmptySlot) {
-      final replaceConfirmed = await showDialog<bool>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          key: const ValueKey<String>('slots_full_dialog'),
-          title: Text('All ${_selectedProfile.slotCount} Slots Are Full'),
-          content: Text(
-            'All ${_selectedProfile.slotCount} dial slots are currently occupied. '
-            'Clear a slot, use a slot\'s Replace WAV button, or pick WAVs to replace slots starting from Slot 01.',
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              key: const ValueKey<String>('slots_full_replace_button'),
-              onPressed: () => Navigator.of(dialogContext).pop(true),
-              child: const Text('Replace from Slot 01'),
-            ),
-          ],
-        ),
-      );
-      if (!mounted || replaceConfirmed != true) {
+      final replaceConfirmed = await _confirmReplaceWhenSlotsFull();
+      if (!mounted || !replaceConfirmed) {
         return;
       }
       replaceFromStart = true;
@@ -599,7 +865,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     );
   }
 
-  void _applyImportedWavList(
+  int _applyImportedWavList(
     List<String> files, {
     required bool replaceAll,
     required String sourceDescription,
@@ -654,6 +920,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         _errorBannerMessage = null;
       }
     });
+    return assignedCount;
   }
 
   void _clearSlot(int slotIndex) {
