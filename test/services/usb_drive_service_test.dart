@@ -66,6 +66,9 @@ void main() {
       expect(sonicIr.expectedWavByteSize, 3116);
       expect(sonicIr.indexFilesToDelete, contains('FILELIST'));
       expect(sonicIr.supportsUsbMassStorage, isTrue);
+      expect(sonicIr.supportsBakedToneShaping, isTrue);
+      expect(sonicIr.hardwareCompanionToneControls, isFalse);
+      expect(sonicIr.isHardwareVerified, isTrue);
       expect(sonicIr.comingSoon, isFalse);
       expect(sonicIr.formatSlotPrefix(1), '01 ');
       expect(sonicIr.formatSlotPrefix(11), '11 ');
@@ -78,6 +81,10 @@ void main() {
       expect(mvave.sampleLength, 2048);
       expect(mvave.slotCount, 32);
       expect(mvave.supportsUsbMassStorage, isFalse);
+      expect(mvave.supportsBakedToneShaping, isTrue);
+      expect(mvave.hardwareCompanionToneControls, isTrue);
+      expect(mvave.isHardwareVerified, isFalse);
+      expect(mvave.verificationNote, contains('pending hardware verification'));
       expect(mvave.comingSoon, isTrue);
     });
   });

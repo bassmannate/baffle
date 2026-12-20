@@ -117,6 +117,13 @@ void main() {
     expect(find.descendant(of: dialog, matching: find.textContaining('3,116 bytes')), findsOneWidget);
     expect(find.descendant(of: dialog, matching: find.textContaining('FILELIST removal on sync')), findsOneWidget);
     expect(find.descendant(of: dialog, matching: find.textContaining('2,048 samples')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: dialog,
+        matching: find.text('Placeholder — pending hardware verification'),
+      ),
+      findsOneWidget,
+    );
 
     // Live diagnostic log viewer contains our logged entry
     expect(find.textContaining('Sample tester mount event'), findsOneWidget);

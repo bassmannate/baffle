@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../dsp/biquad_filter.dart';
 import '../dsp/ir_processor.dart';
 import '../dsp/wav_codec.dart';
 import '../models/device_profile.dart';
@@ -181,6 +182,7 @@ class SyncPreviewPlan {
     required this.indexFilesToDelete,
     this.unchangedSlotCount = 0,
     this.driveDisplayLabel,
+    this.toneShaping = ToneShapingSettings.bypassed,
   });
 
   final String drivePath;
@@ -191,6 +193,7 @@ class SyncPreviewPlan {
   final List<String> indexFilesToDelete;
   final int unchangedSlotCount;
   final String? driveDisplayLabel;
+  final ToneShapingSettings toneShaping;
 
   /// Whether executing sync will actually write, rename, clear, or archive
   /// any WAV files on the target drive.
@@ -733,6 +736,7 @@ class UsbDriveService {
     required List<IrSlot> slots,
     DeviceProfile profile = DeviceProfile.sonicakeSonicIr,
     String? driveDisplayLabel,
+    ToneShapingSettings toneShaping = ToneShapingSettings.bypassed,
   }) async {
     final normalizedPath = _normalizeDirectoryPath(drivePath);
     if (slots.length != profile.slotCount) {
@@ -905,6 +909,7 @@ class UsbDriveService {
       filesToBackup: filesToBackup,
       indexFilesToDelete: indexFilesOnDrive,
       unchangedSlotCount: unchangedSlotCount,
+      toneShaping: toneShaping,
     );
   }
 
@@ -1307,10 +1312,13 @@ class UsbDriveService {
           .where((s) => s.status == SlotStatus.pendingConvert)
           .toList();
       final activeCount = slots.where((s) => s.isActive).length;
+      final toneSummary = !effectiveOptions.toneShaping.isBypassed
+          ? ' [tone: ${effectiveOptions.toneShaping.describeActiveSummary()}]'
+          : '';
       _logger.info(
         LogCategory.sync,
         'Starting sync to "$normalizedDrivePath" (${profile.name}): '
-        '$activeCount active slot(s), ${pendingSlots.length} pending DSP conversion(s).',
+        '$activeCount active slot(s), ${pendingSlots.length} pending DSP conversion(s)$toneSummary.',
       );
 
       // Phase 1: Pre-convert all pending source WAVs in memory before touching
@@ -1652,10 +1660,13 @@ class UsbDriveService {
           .where((s) => s.status == SlotStatus.pendingConvert)
           .toList();
       final activeCount = slots.where((s) => s.isActive).length;
+      final toneSummary = !effectiveOptions.toneShaping.isBypassed
+          ? ' [tone: ${effectiveOptions.toneShaping.describeActiveSummary()}]'
+          : '';
       _logger.info(
         LogCategory.sync,
         'Starting SAF sync to "$treeUri" (${profile.name}): '
-        '$activeCount active slot(s), ${pendingSlots.length} pending DSP conversion(s).',
+        '$activeCount active slot(s), ${pendingSlots.length} pending DSP conversion(s)$toneSummary.',
       );
 
       // Phase 1: Pre-convert all pending source WAVs in memory before touching

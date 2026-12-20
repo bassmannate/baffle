@@ -111,6 +111,11 @@ class SyncPreviewDialog extends StatelessWidget {
                       value:
                           '${profile.name} (${profile.sampleRate} Hz / ${profile.bitDepth}-bit Mono / ${profile.sampleLength} samples · ${formatBytes(profile.expectedWavByteSize)})',
                     ),
+                    if (!plan.toneShaping.isBypassed && plan.convertCount > 0)
+                      _MetaRow(
+                        label: 'Tone Shaping',
+                        value: plan.toneShaping.describeActiveSummary(),
+                      ),
                     const SizedBox(height: 8),
                     Wrap(
                       spacing: 8,

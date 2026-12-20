@@ -171,6 +171,12 @@ class SlotTile extends StatelessWidget {
             IconButton(
               key: ValueKey<String>('assign_slot_${slot.slotNumber}'),
               tooltip: slot.isEmpty ? 'Assign WAV file' : 'Replace WAV file',
+              visualDensity: VisualDensity.compact,
+              style: IconButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+              padding: const EdgeInsets.all(6),
               onPressed: isBusy ? null : onAssignWav,
               icon: const Icon(Icons.audio_file_outlined, size: 19),
             ),
@@ -179,6 +185,12 @@ class SlotTile extends StatelessWidget {
             IconButton(
               key: ValueKey<String>('rename_slot_${slot.slotNumber}'),
               tooltip: 'Rename IR',
+              visualDensity: VisualDensity.compact,
+              style: IconButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+              padding: const EdgeInsets.all(6),
               onPressed: (!isBusy && slot.isActive) ? onRename : null,
               icon: const Icon(Icons.edit_outlined, size: 19),
             ),
@@ -187,6 +199,12 @@ class SlotTile extends StatelessWidget {
             IconButton(
               key: ValueKey<String>('clear_slot_${slot.slotNumber}'),
               tooltip: 'Clear slot',
+              visualDensity: VisualDensity.compact,
+              style: IconButton.styleFrom(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+              padding: const EdgeInsets.all(6),
               onPressed: (!isBusy && !slot.isEmpty) ? onClear : null,
               icon: const Icon(Icons.close, size: 19),
             ),

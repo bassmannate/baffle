@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:baffle/dsp/biquad_filter.dart';
 import 'package:baffle/dsp/wav_codec.dart';
 import 'package:baffle/models/device_profile.dart';
 import 'package:baffle/models/ir_slot.dart';
@@ -278,12 +279,81 @@ void main() {
       final banks = await service.listBanks();
       expect(banks, hasLength(1));
       expect(banks.first.id, 'good_bank');
+      expect(banks.first.toneShaping.isBypassed, isTrue);
       expect(
         logger.entries.any(
           (e) => e.category == LogCategory.bank && e.severity == LogSeverity.warn,
         ),
         isTrue,
       );
+    });
+
+    test('persists optional toneShaping in bank.json and stays backwards compatible with legacy banks', () async {
+      final service = RigBankService(
+        baseDirectoryOverride: banksDir,
+        logger: logger,
+      );
+
+      final wavFile = File('${sourceDir.path}/metal.wav');
+      await wavFile.writeAsBytes(_makeWavBytes(marker: 0.6));
+
+      final slots = List<IrSlot>.generate(11, (i) => IrSlot.empty(i + 1));
+      slots[0] = IrSlot(
+        slotNumber: 1,
+        displayName: 'Tight Metal',
+        sourceFilePath: wavFile.path,
+        status: SlotStatus.pendingConvert,
+      );
+
+      const tone = ToneShapingSettings(
+        hpfEnabled: true,
+        hpfHz: 100.0,
+        lpfEnabled: true,
+        lpfHz: 7500.0,
+        lowShelfGainDb: -2.0,
+        midGainDb: 3.5,
+        midHz: 1400.0,
+        midQ: 1.5,
+        highShelfGainDb: -1.5,
+      );
+
+      final saved = await service.saveBank(
+        name: 'Shaped Metal',
+        slots: slots,
+        toneShaping: tone,
+      );
+      expect(saved.toneShaping, equals(tone));
+
+      final loaded = await service.loadBank(saved.id);
+      expect(loaded.bank.toneShaping, equals(tone));
+
+      // Verify legacy bank.json without any toneShaping field loads cleanly
+      // with bypassed defaults.
+      final legacyDir = await Directory('${banksDir.path}/legacy_bank').create();
+      await File('${legacyDir.path}/slot_01.wav')
+          .writeAsBytes(_makeWavBytes(marker: 0.4));
+      await File('${legacyDir.path}/bank.json').writeAsString(
+        jsonEncode(<String, dynamic>{
+          'id': 'legacy_bank',
+          'name': 'Legacy Bank',
+          'notes': 'Saved before Milestone 4C',
+          'deviceProfileId': DeviceProfile.sonicakeSonicIr.id,
+          'createdAt': DateTime(2026, 12, 10).toIso8601String(),
+          'updatedAt': DateTime(2026, 12, 10).toIso8601String(),
+          'slots': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'slotNumber': 1,
+              'displayName': 'VintageCab',
+              'wavFileName': 'slot_01.wav',
+            },
+          ],
+        }),
+      );
+
+      final loadedLegacy = await service.loadBank('legacy_bank');
+      expect(loadedLegacy.bank.toneShaping.isBypassed, isTrue);
+      expect(loadedLegacy.bank.toneShaping, equals(ToneShapingSettings.bypassed));
+      expect(loadedLegacy.slots.first.displayName, 'VintageCab');
     });
   });
 }

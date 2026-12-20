@@ -1026,6 +1026,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         rigBankService: _rigBankService,
         currentSlots: _slots,
         activeProfile: _selectedProfile,
+        currentToneShaping: _dspOptions.toneShaping,
         activeDrivePath: drivePath.isNotEmpty ? drivePath : null,
       ),
     );
@@ -1036,6 +1037,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     final bank = selection.loadedBank.bank;
     setState(() {
       _slots = selection.loadedBank.slots;
+      _dspOptions = _dspOptions.copyWith(toneShaping: bank.toneShaping);
       _displacedRootWavs = const <String>[];
       _corruptFiles = const <String>[];
       _errorBannerMessage = null;
@@ -1104,6 +1106,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         slots: _slots,
         profile: _selectedProfile,
         driveDisplayLabel: _resolveDriveDisplayLabel(drivePath),
+        toneShaping: _dspOptions.toneShaping,
       );
     } catch (e) {
       if (!mounted) return;
@@ -1303,134 +1306,159 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
 
     return Scaffold(
       backgroundColor: const Color(0xFF0F1117),
-      body: Column(
-        children: <Widget>[
-          _buildTopHeader(theme, scheme),
-          if (_isAndroid) _buildAndroidSafControlBar(theme, scheme),
-          DspControlBar(
-            options: _dspOptions,
-            fadeOutEnabled: _fadeOutEnabled,
-            fadeOutSamples: _fadeOutSamples,
-            isBusy: _isBusy,
-            isDesktop: _isDesktop,
-            onOptionsChanged: (next) => setState(() => _dspOptions = next),
-            onFadeOutEnabledChanged: (enabled) =>
-                setState(() => _fadeOutEnabled = enabled),
-            onFadeOutSamplesChanged: (samples) =>
-                setState(() => _fadeOutSamples = samples),
-            onBatchImport: _batchImportWavs,
-            onImportFolder: _isDesktop ? _importFolderWavs : null,
-          ),
-          if (_isSyncing && _syncProgressValue != null)
-            LinearProgressIndicator(
-              value: _syncProgressValue,
-              minHeight: 3,
-            )
-          else if (_isScanning || _isPreparingSync)
-            const LinearProgressIndicator(minHeight: 3),
-
-          if (_isSyncing && _syncProgressMessage != null)
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-              color: scheme.primary.withValues(alpha: 0.12),
-              child: Text(
-                _syncProgressMessage!,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: scheme.primary,
-                ),
+      body: LayoutBuilder(
+        builder: (context, viewportConstraints) {
+          final isCompactViewport = viewportConstraints.maxWidth < 720;
+          final topControls = Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              _buildTopHeader(theme, scheme),
+              if (_isAndroid) _buildAndroidSafControlBar(theme, scheme),
+              DspControlBar(
+                options: _dspOptions,
+                fadeOutEnabled: _fadeOutEnabled,
+                fadeOutSamples: _fadeOutSamples,
+                isBusy: _isBusy,
+                isDesktop: _isDesktop,
+                onOptionsChanged: (next) => setState(() => _dspOptions = next),
+                onFadeOutEnabledChanged: (enabled) =>
+                    setState(() => _fadeOutEnabled = enabled),
+                onFadeOutSamplesChanged: (samples) =>
+                    setState(() => _fadeOutSamples = samples),
+                onBatchImport: _batchImportWavs,
+                onImportFolder: _isDesktop ? _importFolderWavs : null,
               ),
-            ),
+            ],
+          );
 
-          if (_statusBannerMessage != null)
-            _buildAlertBanner(
-              key: const ValueKey<String>('status_banner'),
-              icon: _statusBannerMessage!.toLowerCase().contains('disconnect')
-                  ? Icons.usb_off
-                  : Icons.info_outline,
-              color: scheme.secondary,
-              title: _statusBannerMessage!,
-              onDismiss: () => setState(() => _statusBannerMessage = null),
-            ),
+          return Column(
+            children: <Widget>[
+              if (isCompactViewport)
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: viewportConstraints.maxHeight * 0.58,
+                  ),
+                  child: SingleChildScrollView(child: topControls),
+                )
+              else
+                topControls,
+              if (_isSyncing && _syncProgressValue != null)
+                LinearProgressIndicator(
+                  value: _syncProgressValue,
+                  minHeight: 3,
+                )
+              else if (_isScanning || _isPreparingSync)
+                const LinearProgressIndicator(minHeight: 3),
 
-          if (_errorBannerMessage != null)
-            _buildAlertBanner(
-              key: const ValueKey<String>('error_banner'),
-              icon: Icons.error_outline,
-              color: scheme.error,
-              title: _errorBannerMessage!,
-              onDismiss: () => setState(() => _errorBannerMessage = null),
-            ),
-
-          if (hasDriveWarnings) _buildDriveWarningBanner(theme, scheme),
-
-          if (_lastSyncResult != null) _buildPostSyncBanner(theme, scheme),
-
-          // Slot list header bar
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.fromLTRB(18, 10, 18, 4),
-            child: Wrap(
-              spacing: 12,
-              runSpacing: 4,
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: <Widget>[
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 4,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: <Widget>[
-                    Text(
-                      'DIAL SLOTS (01–${_selectedProfile.slotCount.toString().padLeft(2, '0')})',
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        letterSpacing: 0.8,
-                        fontWeight: FontWeight.w700,
-                      ),
+              if (_isSyncing && _syncProgressMessage != null)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 6,
+                  ),
+                  color: scheme.primary.withValues(alpha: 0.12),
+                  child: Text(
+                    _syncProgressMessage!,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: scheme.primary,
                     ),
-                    if (_foundIndexFiles.isNotEmpty)
-                      Text(
-                        'Index cache detected: ${_foundIndexFiles.join(', ')} (auto-cleared on sync)',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                        ),
-                      ),
-                  ],
-                ),
-                Text(
-                  'Drag handle to reorder · Click name to edit',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
                   ),
                 ),
-              ],
-            ),
-          ),
 
-          Expanded(
-            child: ReorderableListView.builder(
-              key: const ValueKey<String>('slots_reorderable_list'),
-              padding: const EdgeInsets.only(top: 4, bottom: 16),
-              buildDefaultDragHandles: false,
-              itemCount: _slots.length,
-              onReorderItem: _onReorderItem,
-              itemBuilder: (context, index) {
-                final slot = _slots[index];
-                return SlotTile(
-                  key: ValueKey<String>('slot_row_${slot.slotNumber}'),
-                  index: index,
-                  slot: slot,
-                  profile: _selectedProfile,
-                  isBusy: _isBusy,
-                  onAssignWav: () => _assignSingleWav(index),
-                  onRename: () => _showRenameDialog(index),
-                  onClear: () => _clearSlot(index),
-                );
-              },
-            ),
-          ),
-        ],
+              if (_statusBannerMessage != null)
+                _buildAlertBanner(
+                  key: const ValueKey<String>('status_banner'),
+                  icon: _statusBannerMessage!
+                          .toLowerCase()
+                          .contains('disconnect')
+                      ? Icons.usb_off
+                      : Icons.info_outline,
+                  color: scheme.secondary,
+                  title: _statusBannerMessage!,
+                  onDismiss: () => setState(() => _statusBannerMessage = null),
+                ),
+
+              if (_errorBannerMessage != null)
+                _buildAlertBanner(
+                  key: const ValueKey<String>('error_banner'),
+                  icon: Icons.error_outline,
+                  color: scheme.error,
+                  title: _errorBannerMessage!,
+                  onDismiss: () => setState(() => _errorBannerMessage = null),
+                ),
+
+              if (hasDriveWarnings) _buildDriveWarningBanner(theme, scheme),
+
+              if (_lastSyncResult != null) _buildPostSyncBanner(theme, scheme),
+
+              // Slot list header bar
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(18, 10, 18, 4),
+                child: Wrap(
+                  spacing: 12,
+                  runSpacing: 4,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        Text(
+                          'DIAL SLOTS (01–${_selectedProfile.slotCount.toString().padLeft(2, '0')})',
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            letterSpacing: 0.8,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        if (_foundIndexFiles.isNotEmpty)
+                          Text(
+                            'Index cache detected: ${_foundIndexFiles.join(', ')} (auto-cleared on sync)',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                    ),
+                    Text(
+                      'Drag handle to reorder · Click name to edit',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+              Expanded(
+                child: ReorderableListView.builder(
+                  key: const ValueKey<String>('slots_reorderable_list'),
+                  padding: const EdgeInsets.only(top: 4, bottom: 16),
+                  buildDefaultDragHandles: false,
+                  itemCount: _slots.length,
+                  onReorderItem: _onReorderItem,
+                  itemBuilder: (context, index) {
+                    final slot = _slots[index];
+                    return SlotTile(
+                      key: ValueKey<String>('slot_row_${slot.slotNumber}'),
+                      index: index,
+                      slot: slot,
+                      profile: _selectedProfile,
+                      isBusy: _isBusy,
+                      onAssignWav: () => _assignSingleWav(index),
+                      onRename: () => _showRenameDialog(index),
+                      onClear: () => _clearSlot(index),
+                    );
+                  },
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -1473,23 +1501,26 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                     ),
                   ),
                   const SizedBox(width: 10),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Text(
-                        'Baffle',
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
+                  Flexible(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Text(
+                          'Baffle',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
-                      ),
-                      Text(
-                        '${_selectedProfile.sampleRate ~/ 1000 == 44 ? '44.1' : _selectedProfile.sampleRate / 1000} kHz · ${_selectedProfile.bitDepth}-bit Mono · ${_selectedProfile.sampleLength} smp',
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
+                        Text(
+                          '${_selectedProfile.sampleRate ~/ 1000 == 44 ? '44.1' : _selectedProfile.sampleRate / 1000} kHz · ${_selectedProfile.bitDepth}-bit Mono · ${_selectedProfile.sampleLength} smp',
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ],
               ),
@@ -1509,12 +1540,25 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                     key: const ValueKey<String>('device_profile_dropdown'),
                     value: _selectedProfile,
                     isDense: true,
+                    itemHeight: null,
+                    selectedItemBuilder: (context) {
+                      return DeviceProfile.allProfiles.map((profile) {
+                        return Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            profile.name,
+                            style: TextStyle(color: scheme.onSurface),
+                          ),
+                        );
+                      }).toList();
+                    },
                     items: DeviceProfile.allProfiles.map((profile) {
                       return DropdownMenuItem<DeviceProfile>(
                         value: profile,
                         enabled: !profile.comingSoon,
-                        child: Row(
+                        child: Column(
                           mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
                             Text(
                               profile.name,
@@ -1524,19 +1568,20 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                                     : scheme.onSurface,
                               ),
                             ),
-                            if (profile.comingSoon) ...<Widget>[
-                              const SizedBox(width: 8),
+                            if (profile.comingSoon ||
+                                !profile.isHardwareVerified) ...<Widget>[
+                              const SizedBox(height: 2),
                               Container(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 6,
-                                  vertical: 2,
+                                  vertical: 1.5,
                                 ),
                                 decoration: BoxDecoration(
                                   color: scheme.surfaceContainerHighest,
                                   borderRadius: BorderRadius.circular(4),
                                 ),
                                 child: Text(
-                                  'Coming Soon',
+                                  'Placeholder — pending hardware verification',
                                   style: theme.textTheme.labelSmall?.copyWith(
                                     color: scheme.onSurfaceVariant,
                                     fontSize: 10,

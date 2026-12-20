@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../dsp/biquad_filter.dart';
 import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
 import '../services/rig_bank_service.dart';
@@ -23,12 +24,14 @@ class RigBankDialog extends StatefulWidget {
     required this.rigBankService,
     required this.currentSlots,
     required this.activeProfile,
+    this.currentToneShaping = ToneShapingSettings.bypassed,
     this.activeDrivePath,
   });
 
   final RigBankService rigBankService;
   final List<IrSlot> currentSlots;
   final DeviceProfile activeProfile;
+  final ToneShapingSettings currentToneShaping;
   final String? activeDrivePath;
 
   @override
@@ -107,6 +110,7 @@ class _RigBankDialogState extends State<RigBankDialog> {
         notes: _notesController.text.trim(),
         slots: widget.currentSlots,
         profile: widget.activeProfile,
+        toneShaping: widget.currentToneShaping,
         activeDrivePath: widget.activeDrivePath,
       );
       final banks = await widget.rigBankService.listBanks();
@@ -573,6 +577,34 @@ class _RigBankDialogState extends State<RigBankDialog> {
                                                   ),
                                                 ),
                                               ),
+                                              if (!bank.toneShaping.isBypassed)
+                                                Container(
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                    horizontal: 8,
+                                                    vertical: 2,
+                                                  ),
+                                                  decoration: BoxDecoration(
+                                                    color: scheme.secondary
+                                                        .withValues(
+                                                      alpha: 0.16,
+                                                    ),
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                      999,
+                                                    ),
+                                                  ),
+                                                  child: Text(
+                                                    'EQ/Filter',
+                                                    style: theme
+                                                        .textTheme.labelSmall
+                                                        ?.copyWith(
+                                                      color: scheme.secondary,
+                                                      fontWeight:
+                                                          FontWeight.w700,
+                                                    ),
+                                                  ),
+                                                ),
                                             ],
                                           ),
                                           if (bank.notes.isNotEmpty) ...<Widget>[

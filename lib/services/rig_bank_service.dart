@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../dsp/biquad_filter.dart';
 import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
 import 'diagnostic_logger.dart';
@@ -66,6 +67,7 @@ class RigBank {
     required this.createdAt,
     required this.updatedAt,
     required this.slots,
+    this.toneShaping = ToneShapingSettings.bypassed,
   });
 
   factory RigBank.fromJson(Map<String, dynamic> json) {
@@ -109,6 +111,15 @@ class RigBank {
     }
     parsedSlots.sort((a, b) => a.slotNumber.compareTo(b.slotNumber));
 
+    final rawToneShaping = json['toneShaping'];
+    final toneShaping = rawToneShaping is Map<String, dynamic>
+        ? ToneShapingSettings.fromJson(rawToneShaping)
+        : rawToneShaping is Map
+            ? ToneShapingSettings.fromJson(
+                rawToneShaping.map((k, v) => MapEntry(k.toString(), v)),
+              )
+            : ToneShapingSettings.bypassed;
+
     return RigBank(
       id: id,
       name: name,
@@ -117,6 +128,7 @@ class RigBank {
       createdAt: createdAt,
       updatedAt: updatedAt,
       slots: List<RigBankSlotMetadata>.unmodifiable(parsedSlots),
+      toneShaping: toneShaping,
     );
   }
 
@@ -127,6 +139,10 @@ class RigBank {
   final DateTime createdAt;
   final DateTime updatedAt;
   final List<RigBankSlotMetadata> slots;
+
+  /// Optional persisted tone-shaping preset (defaults to bypassed for legacy
+  /// `bank.json` files created before Milestone 4C).
+  final ToneShapingSettings toneShaping;
 
   /// Number of occupied slots with stored WAV payloads in this bank.
   int get occupiedSlotCount => slots.where((s) => s.isOccupied).length;
@@ -143,6 +159,7 @@ class RigBank {
     DateTime? createdAt,
     DateTime? updatedAt,
     List<RigBankSlotMetadata>? slots,
+    ToneShapingSettings? toneShaping,
   }) {
     return RigBank(
       id: id ?? this.id,
@@ -152,6 +169,7 @@ class RigBank {
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
       slots: slots ?? this.slots,
+      toneShaping: toneShaping ?? this.toneShaping,
     );
   }
 
@@ -163,6 +181,7 @@ class RigBank {
         'createdAt': createdAt.toIso8601String(),
         'updatedAt': updatedAt.toIso8601String(),
         'slots': slots.map((s) => s.toJson()).toList(),
+        if (!toneShaping.isBypassed) 'toneShaping': toneShaping.toJson(),
       };
 }
 
@@ -285,6 +304,7 @@ class RigBankService {
     String notes = '',
     required List<IrSlot> slots,
     DeviceProfile profile = DeviceProfile.sonicakeSonicIr,
+    ToneShapingSettings toneShaping = ToneShapingSettings.bypassed,
     String? activeDrivePath,
     String? id,
   }) async {
@@ -483,6 +503,7 @@ class RigBankService {
         createdAt: preservedCreatedAt ?? now,
         updatedAt: now,
         slots: List<RigBankSlotMetadata>.unmodifiable(metadataList),
+        toneShaping: toneShaping,
       );
 
       final manifestFile = File(

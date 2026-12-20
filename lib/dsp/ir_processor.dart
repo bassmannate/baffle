@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import '../services/diagnostic_logger.dart';
+import 'biquad_filter.dart';
 import 'resampler.dart';
 import 'wav_codec.dart';
 
@@ -27,6 +28,7 @@ class IrProcessingOptions {
     this.normalizationMode = NormalizationMode.peak,
     this.targetPeakDbFs = -0.5,
     this.targetRmsDbFs = -18.0,
+    this.toneShaping = ToneShapingSettings.bypassed,
   });
 
   /// Target output sample rate in Hz (default 44,100 Hz for SonicIR).
@@ -50,6 +52,10 @@ class IrProcessingOptions {
   /// [NormalizationMode.rms].
   final double targetRmsDbFs;
 
+  /// Optional pre-baked companion tone-shaping stage (HPF / LPF / 3-band EQ).
+  /// Defaults to [ToneShapingSettings.bypassed] for bit-exact pass-through.
+  final ToneShapingSettings toneShaping;
+
   IrProcessingOptions copyWith({
     int? targetSampleRate,
     int? targetLengthSamples,
@@ -57,6 +63,7 @@ class IrProcessingOptions {
     NormalizationMode? normalizationMode,
     double? targetPeakDbFs,
     double? targetRmsDbFs,
+    ToneShapingSettings? toneShaping,
   }) {
     return IrProcessingOptions(
       targetSampleRate: targetSampleRate ?? this.targetSampleRate,
@@ -65,6 +72,7 @@ class IrProcessingOptions {
       normalizationMode: normalizationMode ?? this.normalizationMode,
       targetPeakDbFs: targetPeakDbFs ?? this.targetPeakDbFs,
       targetRmsDbFs: targetRmsDbFs ?? this.targetRmsDbFs,
+      toneShaping: toneShaping ?? this.toneShaping,
     );
   }
 }
@@ -80,6 +88,7 @@ class IrProcessingResult {
     required this.wasTruncated,
     required this.peakLimiterEngaged,
     required this.appliedGainLinear,
+    this.toneShapingApplied = false,
   });
 
   /// Final 24-bit signed little-endian mono WAV file bytes.
@@ -104,13 +113,17 @@ class IrProcessingResult {
 
   /// Linear gain multiplier applied during the normalization stage.
   final double appliedGainLinear;
+
+  /// True when non-bypassed [ToneShapingSettings] were applied before
+  /// truncation and normalization.
+  final bool toneShapingApplied;
 }
 
 /// End-to-end Impulse Response DSP processor:
 ///
-/// decode -> mono downmix -> resample -> truncate/zero-pad ->
-/// conditional cosine fade-out -> normalize (with RMS peak-clip safety) ->
-/// encode 24-bit mono WAV.
+/// decode -> mono downmix -> resample -> optional ToneShapingSettings
+/// (HPF / LPF / 3-band EQ) -> truncate/zero-pad -> conditional cosine fade-out
+/// -> normalize (with RMS peak-clip safety) -> encode 24-bit mono WAV.
 class IrProcessor {
   const IrProcessor({
     this.decoder = const WavDecoder(),
@@ -163,23 +176,39 @@ class IrProcessor {
         targetSampleRate: options.targetSampleRate,
       );
 
-      // 4. Truncate or zero-pad to targetLengthSamples.
-      final bool wasTruncated = resampled.length > options.targetLengthSamples;
+      // 4. Apply optional tone-shaping filters at target rate before truncation
+      //    and fade-out (skipped completely when bypassed for bit-exact output).
+      final bool toneShapingApplied = !options.toneShaping.isBypassed;
+      final Float64List shaped;
+      if (toneShapingApplied) {
+        final filtered = applyToneShaping(
+          resampled,
+          options.targetSampleRate.toDouble(),
+          options.toneShaping,
+        );
+        shaped =
+            filtered is Float64List ? filtered : Float64List.fromList(filtered);
+      } else {
+        shaped = resampled;
+      }
+
+      // 5. Truncate or zero-pad to targetLengthSamples.
+      final bool wasTruncated = shaped.length > options.targetLengthSamples;
       final Float64List sized = _truncateOrPad(
-        resampled,
+        shaped,
         options.targetLengthSamples,
       );
 
-      // 5. Apply raised-cosine fade-out taper only when truncated.
+      // 6. Apply raised-cosine fade-out taper only when truncated.
       final bool fadeApplied = wasTruncated && options.fadeOutSamples > 0;
       if (fadeApplied) {
         _applyCosineFadeOut(sized, options.fadeOutSamples);
       }
 
-      // 6. Normalize volume (with mandatory peak-clip safety on RMS mode).
+      // 7. Normalize volume (with mandatory peak-clip safety on RMS mode).
       final normResult = _normalize(sized, options);
 
-      // 7. Encode to 24-bit mono WAV.
+      // 8. Encode to 24-bit mono WAV.
       final Uint8List wavBytes = encoder.encode(
         sized,
         sampleRate: options.targetSampleRate,
@@ -200,6 +229,9 @@ class IrProcessor {
               'ceiling ${options.targetPeakDbFs.toStringAsFixed(1)} dBFS, '
               'gain $gainText${normResult.peakLimiterEngaged ? ', peak-limited' : ''})',
       };
+      final toneDesc = toneShapingApplied
+          ? ', tone(${options.toneShaping.describeActiveSummary()})'
+          : '';
 
       activeLogger.info(
         LogCategory.dsp,
@@ -210,7 +242,7 @@ class IrProcessor {
         '(${options.targetLengthSamples} smp, ${wavBytes.length} B) '
         '[${wasResampled ? 'resampled' : 'native-rate'}, '
         '${wasTruncated ? 'truncated${fadeApplied ? '+fade(${options.fadeOutSamples})' : ''}' : 'padded/exact'}, '
-        '$normDesc]',
+        '$normDesc$toneDesc]',
       );
 
       return IrProcessingResult(
@@ -221,6 +253,7 @@ class IrProcessor {
         wasTruncated: wasTruncated,
         peakLimiterEngaged: normResult.peakLimiterEngaged,
         appliedGainLinear: normResult.appliedGainLinear,
+        toneShapingApplied: toneShapingApplied,
       );
     } catch (e) {
       activeLogger.error(
@@ -267,6 +300,7 @@ class IrProcessor {
         'Target RMS dBFS must be finite and <= 0.0.',
       );
     }
+    options.toneShaping.validate();
   }
 
   static Float64List _truncateOrPad(Float64List samples, int targetLength) {

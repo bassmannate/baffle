@@ -297,21 +297,22 @@ class _AboutDiagnosticsDialogState extends State<AboutDiagnosticsDialog> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: <Widget>[
                             _HardwareSpecRow(
-                              name: 'Sonicake SonicIR',
-                              badge: 'Active',
+                              name: DeviceProfile.sonicakeSonicIr.name,
+                              badge: 'Verified · Active',
                               badgeColor: const Color(0xFF4ADE80),
                               details:
-                                  '11 slots (01–11), 44.1 kHz / 24-bit / Mono PCM WAV, '
-                                  '1,024 samples (23.2 ms, 3,116 bytes), FILELIST removal on sync.',
+                                  '11 slots (01–11), 44.1 kHz / 24-bit Mono WAV, '
+                                  '1,024 samples (3,116 bytes), FILELIST removal on sync, optional baked HPF/LPF/EQ.',
                             ),
-                            const SizedBox(height: 8),
+                            const SizedBox(height: 6),
                             _HardwareSpecRow(
-                              name: 'M-Vave IR Box',
-                              badge: 'Staged',
-                              badgeColor: scheme.secondary,
+                              name: DeviceProfile.mvaveIrBox.name,
+                              badge:
+                                  'Placeholder — pending hardware verification',
+                              badgeColor: const Color(0xFFFBBF24),
                               details:
-                                  '32 slots, 44.1 kHz / 24-bit / Mono PCM WAV, '
-                                  '2,048 samples (46.4 ms).',
+                                  '44.1 kHz / 24-bit Mono WAV, 2,048 samples target placeholder; '
+                                  'companion HPF/LPF/EQ concept. Slot count, naming, index cache, and protocol unconfirmed.',
                             ),
                           ],
                         ),
@@ -566,7 +567,10 @@ class _HardwareSpecRow extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: <Widget>[
             Text(
               name,
@@ -574,7 +578,6 @@ class _HardwareSpecRow extends StatelessWidget {
                 fontWeight: FontWeight.w700,
               ),
             ),
-            const SizedBox(width: 8),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
               decoration: BoxDecoration(

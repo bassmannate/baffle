@@ -121,11 +121,14 @@ void main() {
       expect(find.text(label), findsOneWidget);
     }
 
-    // Open device profile dropdown and confirm M-Vave IR Box has Coming Soon badge
+    // Open device profile dropdown and confirm M-Vave IR Box has unverified placeholder badge
     await tester.tap(find.byKey(const ValueKey<String>('device_profile_dropdown')));
     await tester.pumpAndSettle();
     expect(find.text('M-Vave IR Box'), findsOneWidget);
-    expect(find.text('Coming Soon'), findsOneWidget);
+    expect(
+      find.text('Placeholder — pending hardware verification'),
+      findsOneWidget,
+    );
   }, timeout: const Timeout(Duration(seconds: 15)));
 
   testWidgets('scans drive with corrupt 0B and extra WAVs, reorders slots, renames, batch imports, and syncs', (tester) async {

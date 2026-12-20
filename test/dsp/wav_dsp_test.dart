@@ -2,9 +2,11 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:baffle/dsp/biquad_filter.dart';
 import 'package:baffle/dsp/ir_processor.dart';
 import 'package:baffle/dsp/resampler.dart';
 import 'package:baffle/dsp/wav_codec.dart';
+import 'package:baffle/services/diagnostic_logger.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 // Standard WAVE_FORMAT_EXTENSIBLE SubFormat GUIDs.
@@ -812,6 +814,147 @@ void main() {
       final expectedPeak = math.pow(10.0, -0.5 / 20.0).toDouble();
       expect(_computePeak(outAudio.samples), closeTo(expectedPeak, 1e-5));
       expect(outAudio.samples.last, closeTo(0.0, 1e-6));
+    });
+
+    test('bypassed ToneShapingSettings produces bit-identical Milestone 1 output', () {
+      const frames = 2048;
+      final samples = Float64List(frames);
+      for (int i = 0; i < frames; i++) {
+        final env = math.exp(-i / 320.0);
+        samples[i] = 0.4 * env * math.sin(2.0 * math.pi * 650.0 * i / 44100.0);
+      }
+      final inputWav = encoder.encode(samples, sampleRate: 44100);
+
+      final defaultResult = processor.process(
+        inputWav,
+        options: const IrProcessingOptions(
+          targetSampleRate: 44100,
+          targetLengthSamples: 1024,
+          fadeOutSamples: 48,
+          normalizationMode: NormalizationMode.peak,
+          targetPeakDbFs: -0.5,
+        ),
+      );
+
+      final explicitBypassResult = processor.process(
+        inputWav,
+        options: const IrProcessingOptions(
+          targetSampleRate: 44100,
+          targetLengthSamples: 1024,
+          fadeOutSamples: 48,
+          normalizationMode: NormalizationMode.peak,
+          targetPeakDbFs: -0.5,
+          toneShaping: ToneShapingSettings(
+            hpfEnabled: false,
+            hpfHz: 250.0,
+            lpfEnabled: false,
+            lpfHz: 3000.0,
+            lowShelfGainDb: 0.0,
+            midGainDb: 0.0,
+            highShelfGainDb: 0.0,
+          ),
+        ),
+      );
+
+      expect(defaultResult.toneShapingApplied, isFalse);
+      expect(explicitBypassResult.toneShapingApplied, isFalse);
+      expect(explicitBypassResult.wavBytes, orderedEquals(defaultResult.wavBytes));
+      expect(
+        explicitBypassResult.processedSamples,
+        orderedEquals(defaultResult.processedSamples),
+      );
+    });
+
+    test('active HPF/LPF/EQ shapes spectrum while staying normalized and clip-free', () {
+      // Composite signal: 60 Hz rumble + 1 kHz midrange + 12 kHz fizz.
+      const frames = 2048;
+      final samples = Float64List(frames);
+      for (int i = 0; i < frames; i++) {
+        samples[i] =
+            0.35 * math.sin(2.0 * math.pi * 60.0 * i / 44100.0) +
+            0.25 * math.sin(2.0 * math.pi * 1000.0 * i / 44100.0) +
+            0.35 * math.sin(2.0 * math.pi * 12000.0 * i / 44100.0);
+      }
+      final inputWav = encoder.encode(samples, sampleRate: 44100);
+
+      final logger = DiagnosticLogger(capacity: 50);
+      final loggedProcessor = IrProcessor(logger: logger);
+
+      final bypassed = loggedProcessor.process(
+        inputWav,
+        options: const IrProcessingOptions(
+          normalizationMode: NormalizationMode.none,
+        ),
+      );
+
+      final shapedUnnormalized = loggedProcessor.process(
+        inputWav,
+        options: const IrProcessingOptions(
+          normalizationMode: NormalizationMode.none,
+          toneShaping: ToneShapingSettings(
+            hpfEnabled: true,
+            hpfHz: 300.0,
+            lpfEnabled: true,
+            lpfHz: 2500.0,
+          ),
+        ),
+      );
+
+      expect(shapedUnnormalized.toneShapingApplied, isTrue);
+      // Removing both 60 Hz and 12 kHz significantly reduces total RMS energy.
+      expect(
+        _computeRms(shapedUnnormalized.processedSamples),
+        lessThan(_computeRms(bypassed.processedSamples) * 0.7),
+      );
+
+      // Aggressive +12 dB boosts across all 3 EQ bands must still normalize
+      // cleanly below targetPeakDbFs with zero clipping or NaN/Inf.
+      final boostedNormalized = loggedProcessor.process(
+        inputWav,
+        sourceLabel: 'BoostCab.wav',
+        options: const IrProcessingOptions(
+          normalizationMode: NormalizationMode.peak,
+          targetPeakDbFs: -0.5,
+          toneShaping: ToneShapingSettings(
+            hpfEnabled: true,
+            hpfHz: 80.0,
+            lpfEnabled: true,
+            lpfHz: 8000.0,
+            lowShelfGainDb: 12.0,
+            midGainDb: 12.0,
+            midHz: 1000.0,
+            midQ: 1.5,
+            highShelfGainDb: 12.0,
+          ),
+        ),
+      );
+
+      final expectedPeak = math.pow(10.0, -0.5 / 20.0).toDouble();
+      expect(boostedNormalized.toneShapingApplied, isTrue);
+      expect(boostedNormalized.wavBytes.length, 3116);
+      expect(
+        boostedNormalized.processedSamples.every((s) => s.isFinite),
+        isTrue,
+      );
+      expect(
+        _computePeak(boostedNormalized.processedSamples),
+        closeTo(expectedPeak, 1e-5),
+      );
+      expect(
+        _computePeak(boostedNormalized.processedSamples),
+        lessThanOrEqualTo(1.0),
+      );
+
+      // DiagnosticLogger recorded concise tone-shaping summary for the conversion.
+      expect(
+        logger.entries.any(
+          (e) =>
+              e.category == LogCategory.dsp &&
+              e.message.contains('BoostCab.wav') &&
+              e.message.contains('tone(HPF=80Hz, LPF=8000Hz'),
+        ),
+        isTrue,
+      );
     });
   });
 }

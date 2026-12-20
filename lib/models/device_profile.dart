@@ -14,6 +14,10 @@ class DeviceProfile {
     this.slotPrefixSeparator = ' ',
     this.indexFilesToDelete = const <String>[],
     this.supportsUsbMassStorage = true,
+    this.supportsBakedToneShaping = true,
+    this.hardwareCompanionToneControls = false,
+    this.isHardwareVerified = false,
+    this.verificationNote = '',
     this.comingSoon = false,
     this.description = '',
   });
@@ -53,6 +57,22 @@ class DeviceProfile {
 
   /// Whether this pedal exposes a USB mass-storage volume for IR syncing.
   final bool supportsUsbMassStorage;
+
+  /// Whether Baffle can pre-bake optional HPF/LPF/3-band EQ tone shaping into
+  /// exported IR WAVs for this target.
+  final bool supportsBakedToneShaping;
+
+  /// Whether the target hardware concept includes companion/on-device tone
+  /// controls (e.g., HPF/LPF/EQ) whose protocol may be supported in future
+  /// releases once hardware-verified.
+  final bool hardwareCompanionToneControls;
+
+  /// True only when slot count, filename conventions, index cache behavior,
+  /// and transport have been confirmed against real hardware.
+  final bool isHardwareVerified;
+
+  /// Human-readable hardware verification status note for UI and diagnostics.
+  final String verificationNote;
 
   /// Whether support for this device is planned for a future release.
   final bool comingSoon;
@@ -95,11 +115,20 @@ class DeviceProfile {
     slotPrefixSeparator: ' ',
     indexFilesToDelete: <String>['FILELIST'],
     supportsUsbMassStorage: true,
+    supportsBakedToneShaping: true,
+    hardwareCompanionToneControls: false,
+    isHardwareVerified: true,
+    verificationNote: 'Hardware-verified USB mass-storage profile.',
     comingSoon: false,
     description: '11 slots · 44.1 kHz / 24-bit Mono / 1024 smp · USB Drive',
   );
 
-  /// Placeholder profile for M-Vave IR Box (MIDI/BLE transport planned).
+  /// Unverified placeholder profile for M-Vave IR Box.
+  ///
+  /// Only the 2048-sample / 44.1 kHz target placeholder and companion
+  /// HPF/LPF/EQ concept are modeled here. Slot count, filename prefix, volume
+  /// label, index filename, and USB/BLE/MIDI transport remain unverified and
+  /// pending direct hardware confirmation.
   static const DeviceProfile mvaveIrBox = DeviceProfile(
     id: 'mvave_ir_box',
     name: 'M-Vave IR Box',
@@ -108,13 +137,19 @@ class DeviceProfile {
     bitDepth: 24,
     channels: 1,
     sampleLength: 2048,
-    slotCount: 32,
-    zeroPadSlotPrefix: true,
-    slotPrefixSeparator: ' ',
-    indexFilesToDelete: <String>[],
-    supportsUsbMassStorage: false,
+    slotCount: 32, // Placeholder only — pending hardware confirmation.
+    zeroPadSlotPrefix: true, // Placeholder only — pending hardware confirmation.
+    slotPrefixSeparator: ' ', // Placeholder only — pending hardware confirmation.
+    indexFilesToDelete: <String>[], // Pending hardware confirmation.
+    supportsUsbMassStorage: false, // Transport protocol pending confirmation.
+    supportsBakedToneShaping: true,
+    hardwareCompanionToneControls: true,
+    isHardwareVerified: false,
+    verificationNote:
+        'Placeholder — pending hardware verification (slot count, naming, volume label, index file, and USB/BLE/MIDI protocol unconfirmed).',
     comingSoon: true,
-    description: '32 slots · 44.1 kHz / 24-bit Mono / 2048 smp · MIDI / BLE',
+    description:
+        'Placeholder — pending hardware verification · 44.1 kHz / 24-bit Mono / 2048 smp target · companion HPF / LPF / EQ concept',
   );
 
   /// All registered hardware profiles in UI display order.
