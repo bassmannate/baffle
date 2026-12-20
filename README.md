@@ -4,7 +4,7 @@ Baffle is a cross-platform Flutter desktop and mobile application for converting
 
 ## Supported Hardware Targets
 
-- **Sonicake SonicIR** *(Hardware-verified · v0.1.0 active target)*: USB mass storage, 11 dial slots (`01 `–`11 `), 44.1 kHz / 24-bit / mono uncompressed PCM WAV, 1024 samples (`3,116` bytes), automatic `FILELIST` re-index cleanup, optional pre-baked HPF/LPF/3-band EQ tone shaping.
+- **Sonicake SonicIR** *(Hardware-verified · v0.4.0 beta active target)*: USB mass storage, 11 dial slots (`01 `–`11 `), 44.1 kHz / 24-bit / mono uncompressed PCM WAV, 1024 samples (`3,116` bytes), automatic `FILELIST` re-index cleanup, optional pre-baked HPF/LPF/3-band EQ tone shaping.
 - **M-Vave IR Box** *(Placeholder — pending hardware verification)*: 44.1 kHz / 24-bit / mono / 2048-sample target placeholder and companion HPF/LPF/EQ concept modeled. Slot count, filename prefix, volume label, index cache filename, and USB/BLE/MIDI transport protocol remain unverified and pending direct hardware confirmation.
 
 ## Zero-Dependency Architecture
@@ -29,7 +29,7 @@ See [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) for architecture rules and [SPEC.md
 2. **Drive Safety Checks**: OS metadata folders (`.Trash-*`, `System Volume Information`, `$RECYCLE.BIN`, `.Spotlight-V100`, `.fseventsd`, `_baffle_backup`) are ignored. Any 0-byte/invalid WAVs are flagged as `Corrupt`, and any unprefixed or out-of-range root WAVs are flagged so they don't shift dial slots `01`–`11`.
 3. **Configure Batch DSP, Optional Tone Shaping & Import/Arrange Slots**: Choose **Peak** or **RMS** normalization (with peak-clip safety), adjust target level and cosine tail fade-out, and optionally expand **Tone Shaping (HPF / LPF / EQ)** to pre-bake 12 dB/oct Butterworth HPF (20–400 Hz), LPF (2–18 kHz), and 3-band EQ (Low Shelf, parametric Mid with Freq/Q, High Shelf, ±12 dB) into converted IRs before truncation and normalization (defaults to bypassed for bit-exact pass-through, with an active indicator badge and one-click **Reset / Bypass**). Import WAVs using any of:
    - **Desktop Drag-and-Drop (Linux & Windows)**: Drag and drop `.wav`/`.WAV` files or folders directly onto the Baffle window. Dropped WAVs fill consecutive open slots (or prompt to replace from Slot 01 when all 11 slots are full); dropped folders expand sorted `.wav` files using the folder import flow; non-WAV files in mixed drops are skipped with a concise notice; drops while a modal dialog is open are safely blocked until the dialog is closed.
-     - *Windows note*: Standard Windows User Interface Privilege Isolation (UIPI) blocks drag-and-drop from an elevated (Administrator) File Explorer window into a non-elevated application process. Run both Explorer and Baffle at normal user privilege for drag-and-drop. *(Windows native runner C++ changes are pending automated MSVC compile verification in Milestone 4D GitHub Actions CI.)*
+     - *Windows note*: Standard Windows User Interface Privilege Isolation (UIPI) blocks drag-and-drop from an elevated (Administrator) File Explorer window into a non-elevated application process. Run both Explorer and Baffle at normal user privilege for drag-and-drop. *(Windows native runner C++ compilation is wired into GitHub Actions CI and awaiting post-push verification.)*
    - **Picker & Slot Controls**: Use **Add WAVs...** (fills empty slots or prompts if full), **Import Folder...** (scans `.wav` files in sorted order to fill empty slots or confirm replacing all), or per-slot assign/replace buttons; rename IRs inline or drag handles to reorder slots `01`–`11`.
 4. **Pre-Sync Preview & Safe Sync to Pedal**:
    - Clicking **Sync to Pedal** opens a **Pre-Sync Preview & Confirmation Dialog** summarizing the target path and device profile, slots to write/rename (with target byte size and sample count), slots to remove/clear, whether `FILELIST` (or the profile's index file) will be deleted, and which existing/unprefixed root WAVs will be archived to `_baffle_backup/`. If there are no changes, Baffle shows a concise *"Nothing to sync"* notice without touching the drive.
@@ -42,6 +42,39 @@ See [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) for architecture rules and [SPEC.md
 5. **Local Rig Banks & Tester Diagnostics**:
    - Open **Rig Banks** from the top bar to save any 11-slot arrangement (with notes and self-contained copied `slot_01.wav`–`slot_11.wav` files) to your local library (`$XDG_DATA_HOME/baffle/banks` or `$HOME/.local/share/baffle/banks` on Linux, `%APPDATA%\baffle\banks` on Windows, and app files dir on Android). Reload, rename, delete, or **Load & Sync** directly through the safe backup + `FILELIST` pipeline.
    - Open **About & Diagnostics** (`i` icon in the top bar) to inspect environment details, supported hardware specs, live ring-buffer diagnostic logs (500-entry cap), copy logs to the clipboard, or export a timestamped `baffle_diagnostics_YYYYMMDD_HHMMSS.log` file.
+
+## Prebuilt Releases & Beta Smoke Testing
+
+Prebuilt artifacts for **Linux (x64)**, **Windows (x64)**, and **Android (APK)** — including Windows and Android release builds — are compiled and packaged automatically by GitHub Actions CI (`.github/workflows/ci.yml`) on tagged releases (`v*`) and uploaded as build artifacts on `main` / PR runs.
+
+### Verify Checksums (SHA-256)
+Download `SHA256SUMS.txt` alongside your platform archive from the GitHub Release page:
+
+- **Linux / macOS**:
+  ```bash
+  sha256sum --ignore-missing -c SHA256SUMS.txt
+  ```
+- **Windows (PowerShell)**:
+  ```powershell
+  Get-FileHash .\baffle-windows-x64-v0.4.0.zip -Algorithm SHA256
+  ```
+  Compare the printed hash with the matching line in `SHA256SUMS.txt`.
+
+### Install Release Artifacts
+- **Linux (`baffle-linux-x64-<version>.tar.gz`)**:
+  ```bash
+  tar -xzf baffle-linux-x64-v0.4.0.tar.gz
+  cd baffle-linux-x64-v0.4.0
+  ./baffle
+  ```
+  *(Requires standard GTK3 runtime libraries; install `zenity` or `kdialog` for native file/folder pickers.)*
+- **Windows (`baffle-windows-x64-<version>.zip`)**:
+  Extract the `.zip` archive to a user-writable folder and run `baffle.exe` (keep all bundled `.dll` files and the `data/` folder alongside `baffle.exe`).
+- **Android (`baffle-android-<version>.apk`)**:
+  Transfer and sideload the APK on your Android device (allow installs from your browser/file manager if prompted). *Beta release APKs are currently signed with Gradle's debug key until a dedicated release signing keystore is configured.*
+
+### Beta Tester Smoke-Test Checklist
+See [docs/SMOKE_TEST.md](docs/SMOKE_TEST.md) for the step-by-step verification checklist across Linux, Windows, Android, physical Sonicake SonicIR hardware, the M-Vave IR Box hardware discovery worksheet, and the bug report template.
 
 ## Building & Testing
 
@@ -73,4 +106,4 @@ flutter test
 
 ## Current Status
 
-**Milestone 4C Complete**: Pure-Dart DSP engine (`lib/dsp/` including `Float64` Transposed Direct Form II RBJ biquad HPF/LPF/3-band EQ in `lib/dsp/biquad_filter.dart`), cross-platform USB mass-storage & Android SAF USB-OTG scanner/sync (`lib/services/usb_drive_service.dart`, `lib/services/saf_bridge.dart`, `android/app/src/main/kotlin/io/github/bassmannate/baffle/SafUsbBridge.kt`), zero-dependency desktop native file/folder picker (`lib/services/desktop_picker_service.dart`: `zenity`/`kdialog` on Linux, PowerShell `OpenFileDialog`/`FolderBrowserDialog` on Windows), zero-dependency native desktop drag-and-drop (`lib/services/file_drop_service.dart`, Linux GTK3 `linux/runner/my_application.cc`, and Windows Win32 `WM_DROPFILES` in `windows/runner/flutter_window.*` — Windows C++ binary build pending Milestone 4D GitHub Actions CI verification), SonicIR 11-slot studio UI with collapsible **Tone Shaping (HPF / LPF / EQ)** controls, desktop import controls (`Add WAVs...`, `Import Folder...`, `Browse Folder...`, and window-wide file/folder drop), Pre-Sync Preview & Backup Confirmation dialog (`lib/ui/sync_preview_dialog.dart`), Android SAF controls, bounded ring-buffer `DiagnosticLogger`, About & Tester Diagnostics dialog (`lib/ui/about_dialog.dart`) with explicit hardware verification status badges (**M-Vave IR Box** clearly labeled *Placeholder — pending hardware verification*), and portable local **Rig Banks** preset storage (`lib/services/rig_bank_service.dart`, `lib/ui/rig_bank_dialog.dart`) with backwards-compatible optional `toneShaping` persistence are complete and verified (96 passing tests, zero external dependencies). Up next is **Milestone 4D** (GitHub Actions CI/CD, desktop/mobile packaging, and release smoke testing) and future hardware-verified M-Vave IR Box protocol support. See [STATUS.md](STATUS.md) for the full roadmap.
+**Milestone 4D Complete (`v0.4.0+2` Beta Prep)**: Pure-Dart DSP engine (`lib/dsp/` including `Float64` Transposed Direct Form II RBJ biquad HPF/LPF/3-band EQ in `lib/dsp/biquad_filter.dart`), cross-platform USB mass-storage & Android SAF USB-OTG scanner/sync (`lib/services/usb_drive_service.dart`, `lib/services/saf_bridge.dart`, `android/app/src/main/kotlin/io/github/bassmannate/baffle/SafUsbBridge.kt`), zero-dependency desktop native file/folder picker (`lib/services/desktop_picker_service.dart`), zero-dependency native desktop drag-and-drop (`lib/services/file_drop_service.dart`, Linux GTK3 `linux/runner/my_application.cc`, Windows Win32 `WM_DROPFILES` in `windows/runner/flutter_window.*`), SonicIR 11-slot studio UI with collapsible **Tone Shaping (HPF / LPF / EQ)** controls, Pre-Sync Preview & Backup Confirmation dialog (`lib/ui/sync_preview_dialog.dart`), bounded ring-buffer `DiagnosticLogger`, About & Tester Diagnostics dialog (`lib/ui/about_dialog.dart`), portable local **Rig Banks** preset storage (`lib/services/rig_bank_service.dart`, `lib/ui/rig_bank_dialog.dart`), GitHub Actions CI & tagged release packaging workflow (`.github/workflows/ci.yml`), and the cross-platform beta smoke-test checklist ([docs/SMOKE_TEST.md](docs/SMOKE_TEST.md)) are in place with zero external runtime dependencies (96 passing local tests). GitHub Actions Windows/Android release builds and physical Windows / M-Vave IR Box hardware checks remain pending post-push CI and hardware verification. See [STATUS.md](STATUS.md) for the full roadmap.
