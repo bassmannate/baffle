@@ -47,7 +47,7 @@ jobs:
 
   build_linux:
     name: Build Linux (x64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     needs: analyze_and_test
     steps:
       - name: Checkout repository
@@ -108,11 +108,21 @@ jobs:
           tar -czf "dist/${STAGE_NAME}.tar.gz" -C staging "${STAGE_NAME}"
           ls -lh "dist/${STAGE_NAME}.tar.gz"
 
-      - name: Upload Linux release artifact
+      - name: Package Linux AppImage
+        shell: bash
+        env:
+          ARTIFACT_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./scripts/package_appimage.sh "${ARTIFACT_VERSION}" dist
+
+      - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: baffle-linux-x64
-          path: dist/baffle-linux-x64-*.tar.gz
+          path: |
+            dist/baffle-linux-x64-*.tar.gz
+            dist/Baffle-*-x86_64.AppImage
           if-no-files-found: error
 
   build_windows:
@@ -264,13 +274,15 @@ jobs:
           rm -rf release-files
           mkdir -p release-files
           find release-assets -type f \
-            \( -name 'baffle-linux-x64-*.tar.gz' -o -name 'baffle-windows-x64-*.zip' -o -name 'baffle-android-*.apk' \) \
+            \( -name 'baffle-linux-x64-*.tar.gz' -o -name 'Baffle-*-x86_64.AppImage' -o -name 'baffle-windows-x64-*.zip' -o -name 'baffle-android-*.apk' \) \
             -exec cp -- {} release-files/ \;
           cd release-files
           test -n "$(find . -maxdepth 1 -name 'baffle-linux-x64-*.tar.gz' -print -quit)"
+          test -n "$(find . -maxdepth 1 -name 'Baffle-*-x86_64.AppImage' -print -quit)"
           test -n "$(find . -maxdepth 1 -name 'baffle-windows-x64-*.zip' -print -quit)"
           test -n "$(find . -maxdepth 1 -name 'baffle-android-*.apk' -print -quit)"
           LC_ALL=C sha256sum \
+            Baffle-*-x86_64.AppImage \
             baffle-android-*.apk \
             baffle-linux-x64-*.tar.gz \
             baffle-windows-x64-*.zip > SHA256SUMS.txt
@@ -292,6 +304,7 @@ jobs:
             --title "Baffle ${TAG_NAME}" \
             --generate-notes \
             ${PRERELEASE_FLAG[@]+"${PRERELEASE_FLAG[@]}"} \
+            release-files/Baffle-*-x86_64.AppImage \
             release-files/baffle-linux-x64-*.tar.gz \
             release-files/baffle-windows-x64-*.zip \
             release-files/baffle-android-*.apk \

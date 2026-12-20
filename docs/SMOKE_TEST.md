@@ -1,12 +1,17 @@
-# Baffle v0.4.0 Beta Smoke-Test Checklist
+# Baffle v0.4.1 Beta Smoke-Test Checklist
 
 Use this copy-friendly checklist to verify release artifacts across Linux, Windows, Android, and physical IR loader hardware. Report issues using the [Bug Report Template](#bug-report-template) below and attach diagnostic logs from **About (`i`) → Copy Logs to Clipboard** or **Save Log File (.log)**.
 
 ---
 
-## 1. Desktop Linux (`baffle-linux-x64-<version>.tar.gz`)
+## 1. Desktop Linux (`Baffle-<version>-x86_64.AppImage` & `baffle-linux-x64-<version>.tar.gz`)
 
-- [ ] **Extract & Launch**: Verify checksum against `SHA256SUMS.txt`, extract with `tar -xzf baffle-linux-x64-<version>.tar.gz`, and launch `./baffle` from the extracted folder. Confirm **About (`i`)** displays `v0.4.0+2`.
+- [ ] **AppImage Quick Check (`Baffle-<version>-x86_64.AppImage`)**: Verify checksum against `SHA256SUMS.txt`, run `chmod +x Baffle-0.4.1-x86_64.AppImage && ./Baffle-0.4.1-x86_64.AppImage` (or with `APPIMAGE_EXTRACT_AND_RUN=1` if FUSE is unavailable), and confirm:
+  - App launches cleanly and **About (`i`)** displays `v0.4.1+3`.
+  - Drag-and-drop a `.wav` file onto the window imports into the next open slot.
+  - **Add WAVs...** opens the host `zenity`/`kdialog` dialog cleanly (verifying unmodified `PATH` in `AppRun`).
+  - USB drive scan and live hotplug detection work when connecting/disconnecting a SonicIR or test USB drive.
+- [ ] **Tarball Extract & Launch**: Verify checksum against `SHA256SUMS.txt`, extract with `tar -xzf baffle-linux-x64-<version>.tar.gz`, and launch `./baffle` from the extracted folder. Confirm **About (`i`)** displays `v0.4.1+3`.
 - [ ] **Native Pickers (`zenity` / `kdialog`)**: Test **Browse Folder...**, **Add WAVs...**, **Import Folder...**, and per-slot assign/replace. Verify `zenity` (or `kdialog` fallback) opens cleanly.
 - [ ] **Cancel Is Not an Error**: Cancel each native file/folder dialog and verify Baffle returns cleanly without displaying an error snackbar or corrupting existing slots.
 - [ ] **Drag-and-Drop — Spaces in Filename**: Drag a `.wav` file containing spaces (e.g., `My 4x12 V30.wav`) onto the window; verify it loads into the next open slot without percent-encoding artifacts (`%20`).
@@ -27,7 +32,7 @@ Use this copy-friendly checklist to verify release artifacts across Linux, Windo
 
 ## 2. Desktop Windows (`baffle-windows-x64-<version>.zip`)
 
-- [ ] **Extract & Launch (No Missing DLLs)**: Verify checksum against `SHA256SUMS.txt`, extract the `.zip` archive to a normal user folder, and launch `baffle.exe`. Confirm it starts cleanly without missing VCRUNTIME/DLL dialogs and shows `v0.4.0+2` in **About (`i`)**.
+- [ ] **Extract & Launch (No Missing DLLs)**: Verify checksum against `SHA256SUMS.txt`, extract the `.zip` archive to a normal user folder, and launch `baffle.exe`. Confirm it starts cleanly without missing VCRUNTIME/DLL dialogs and shows `v0.4.1+3` in **About (`i`)**.
 - [ ] **PowerShell `-STA` File & Folder Dialogs**: Test **Browse Folder...**, **Add WAVs...**, **Import Folder...**, and per-slot assign/replace. Verify Unicode paths/spaces work and canceling a dialog does not raise an error.
 - [ ] **Win32 `WM_DROPFILES` Drag-and-Drop**: Drag `.wav` files (including names with spaces), a folder of `.wav` files, and a mixed `.wav` + non-WAV selection from File Explorer onto the Baffle window; verify import behavior and modal-open guard match Linux.
   - *UIPI Note*: Standard Windows User Interface Privilege Isolation (UIPI) blocks drag-and-drop from an elevated (Administrator) File Explorer window into a non-elevated Baffle process. Confirm testing is done with both Explorer and Baffle running at standard user privilege.
@@ -38,7 +43,7 @@ Use this copy-friendly checklist to verify release artifacts across Linux, Windo
 
 ## 3. Android (`baffle-android-<version>.apk`)
 
-- [ ] **Install APK**: Verify checksum against `SHA256SUMS.txt` and sideload `baffle-android-<version>.apk` onto an Android device *(note: beta builds are signed with Gradle's debug key)*. Confirm **About (`i`)** displays `v0.4.0+2`.
+- [ ] **Install APK**: Verify checksum against `SHA256SUMS.txt` and sideload `baffle-android-<version>.apk` onto an Android device *(note: beta builds are signed with Gradle's debug key)*. Confirm **About (`i`)** displays `v0.4.1+3`.
 - [ ] **SAF USB-OTG Drive Permission & Sync**: Connect a SonicIR pedal (or FAT32 test USB drive) via USB-OTG, tap **Select SonicIR USB Drive (SAF)**, grant folder access, scan slots, sync changes, and confirm `FILELIST` is removed and `_baffle_backup/` is written over SAF. Test **Change Drive** and **Disconnect SAF**.
 - [ ] **System WAV Picker**: Import `.wav` files via the Android system picker (`ACTION_OPEN_DOCUMENT`) into open slots and per-slot assign/replace; confirm cancel does not trigger an error.
 - [ ] **Narrow-Screen Overflow Check**: Inspect the main screen in portrait mode (including expanded **Tone Shaping**, **Sync Preview**, **Rig Banks**, and **About & Diagnostics** dialogs) and verify there are no RenderFlex overflow stripes or clipped action buttons.
@@ -93,9 +98,9 @@ Copy and fill out this template when opening a GitHub issue:
 <!-- Brief description of the issue -->
 
 ### Environment
-- **Baffle Version**: v0.4.0+2 (check About `i`)
+- **Baffle Version**: v0.4.1+3 (check About `i`)
 - **Platform & OS Version**: <!-- e.g., Ubuntu 24.04 x64 / Windows 11 23H2 / Android 14 -->
-- **Artifact / Install Source**: <!-- e.g., GitHub Release .tar.gz / .zip / .apk / local build -->
+- **Artifact / Install Source**: <!-- e.g., GitHub Release .AppImage / .tar.gz / .zip / .apk / local build -->
 - **Hardware Pedal (if applicable)**: <!-- e.g., Sonicake SonicIR / Staging folder only -->
 
 ### Steps to Reproduce

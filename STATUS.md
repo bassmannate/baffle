@@ -60,6 +60,12 @@
 - [x] Verify locally: `.github/workflows/ci.yml` YAML validation, `flutter analyze` (0 issues), `flutter test` (96 passing), and `flutter build linux --debug`.
 - [ ] *Pending post-push verification*: First GitHub Actions run (`build_windows` MSVC `/W4 /WX` compile check of `windows/runner/` `WM_DROPFILES` C++ code, `build_linux`, `build_android`, and `v0.4.0` tag release packaging) and physical Windows / Android / SonicIR / M-Vave IR Box smoke tests.
 
+## Milestone 4E: Linux x86_64 AppImage Packaging (`v0.4.1+3`) *(Complete)*
+- [x] Add standalone executable `scripts/package_appimage.sh` building `Baffle-<version>-x86_64.AppImage` from `build/linux/x64/release/bundle/` with a 256x256 PNG icon (`linux/packaging/baffle.png`), `.DirIcon` symlink, desktop entry (`baffle.desktop`), unmodified `PATH` in `AppRun` (preserving host `zenity`/`kdialog` lookup), `appimagetool-x86_64.AppImage` + static `runtime-x86_64` with `APPIMAGE_EXTRACT_AND_RUN=1` (no `libfuse2` required on CI), and automated `--appimage-extract` sanity verification.
+- [x] Update `.github/workflows/ci.yml`: switch `build_linux` to `ubuntu-22.04` (glibc 2.35 for broader Linux compatibility), run `scripts/package_appimage.sh` after `flutter build linux --release`, upload both `baffle-linux-x64-*.tar.gz` and `Baffle-*-x86_64.AppImage`, attach the `.AppImage` to tag-triggered GitHub Releases, and include it in `SHA256SUMS.txt`.
+- [x] Bump version to `0.4.1+3` in `pubspec.yaml` and `lib/core/app_info.dart` while keeping zero third-party runtime dependencies.
+- [x] Update `README.md`, `docs/SMOKE_TEST.md`, and `STATUS.md` with Linux AppImage run instructions and smoke-test checklist coverage.
+
 ## Future Hardware *(Planned)*
 - [ ] **Future Hardware**: Confirm M-Vave IR Box hardware specs (slot count, filename rules, volume label, index cache, and USB/BLE/MIDI protocol) against physical hardware before enabling M-Vave sync & companion device-control transport.
-- [ ] **Future Packaging**: Optional Linux AppImage / `.deb` packaging polish and dedicated Android release keystore signing via GitHub Actions secrets for post-beta releases.
+- [ ] **Future Packaging**: Optional Linux `.deb` packaging polish and dedicated Android release keystore signing via GitHub Actions secrets for post-beta releases.

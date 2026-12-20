@@ -4,7 +4,7 @@ Baffle is a cross-platform Flutter desktop and mobile application for converting
 
 ## Supported Hardware Targets
 
-- **Sonicake SonicIR** *(Hardware-verified · v0.4.0 beta active target)*: USB mass storage, 11 dial slots (`01 `–`11 `), 44.1 kHz / 24-bit / mono uncompressed PCM WAV, 1024 samples (`3,116` bytes), automatic `FILELIST` re-index cleanup, optional pre-baked HPF/LPF/3-band EQ tone shaping.
+- **Sonicake SonicIR** *(Hardware-verified · v0.4.1 beta active target)*: USB mass storage, 11 dial slots (`01 `–`11 `), 44.1 kHz / 24-bit / mono uncompressed PCM WAV, 1024 samples (`3,116` bytes), automatic `FILELIST` re-index cleanup, optional pre-baked HPF/LPF/3-band EQ tone shaping.
 - **M-Vave IR Box** *(Placeholder — pending hardware verification)*: 44.1 kHz / 24-bit / mono / 2048-sample target placeholder and companion HPF/LPF/EQ concept modeled. Slot count, filename prefix, volume label, index cache filename, and USB/BLE/MIDI transport protocol remain unverified and pending direct hardware confirmation.
 
 ## Zero-Dependency Architecture
@@ -56,15 +56,21 @@ Download `SHA256SUMS.txt` alongside your platform archive from the GitHub Releas
   ```
 - **Windows (PowerShell)**:
   ```powershell
-  Get-FileHash .\baffle-windows-x64-v0.4.0.zip -Algorithm SHA256
+  Get-FileHash .\baffle-windows-x64-v0.4.1.zip -Algorithm SHA256
   ```
   Compare the printed hash with the matching line in `SHA256SUMS.txt`.
 
 ### Install Release Artifacts
-- **Linux (`baffle-linux-x64-<version>.tar.gz`)**:
+- **Linux AppImage (`Baffle-<version>-x86_64.AppImage`)** *(recommended portable single-file executable)*:
   ```bash
-  tar -xzf baffle-linux-x64-v0.4.0.tar.gz
-  cd baffle-linux-x64-v0.4.0
+  chmod +x Baffle-0.4.1-x86_64.AppImage
+  ./Baffle-0.4.1-x86_64.AppImage
+  ```
+  *(Requires standard GTK3 runtime libraries; if FUSE is unavailable on your distro, run with `APPIMAGE_EXTRACT_AND_RUN=1 ./Baffle-0.4.1-x86_64.AppImage`. Install `zenity` or `kdialog` for native file/folder pickers.)*
+- **Linux Tarball (`baffle-linux-x64-<version>.tar.gz`)**:
+  ```bash
+  tar -xzf baffle-linux-x64-v0.4.1.tar.gz
+  cd baffle-linux-x64-v0.4.1
   ./baffle
   ```
   *(Requires standard GTK3 runtime libraries; install `zenity` or `kdialog` for native file/folder pickers.)*
@@ -106,4 +112,4 @@ flutter test
 
 ## Current Status
 
-**Milestone 4D Complete (`v0.4.0+2` Beta Prep)**: Pure-Dart DSP engine (`lib/dsp/` including `Float64` Transposed Direct Form II RBJ biquad HPF/LPF/3-band EQ in `lib/dsp/biquad_filter.dart`), cross-platform USB mass-storage & Android SAF USB-OTG scanner/sync (`lib/services/usb_drive_service.dart`, `lib/services/saf_bridge.dart`, `android/app/src/main/kotlin/io/github/bassmannate/baffle/SafUsbBridge.kt`), zero-dependency desktop native file/folder picker (`lib/services/desktop_picker_service.dart`), zero-dependency native desktop drag-and-drop (`lib/services/file_drop_service.dart`, Linux GTK3 `linux/runner/my_application.cc`, Windows Win32 `WM_DROPFILES` in `windows/runner/flutter_window.*`), SonicIR 11-slot studio UI with collapsible **Tone Shaping (HPF / LPF / EQ)** controls, Pre-Sync Preview & Backup Confirmation dialog (`lib/ui/sync_preview_dialog.dart`), bounded ring-buffer `DiagnosticLogger`, About & Tester Diagnostics dialog (`lib/ui/about_dialog.dart`), portable local **Rig Banks** preset storage (`lib/services/rig_bank_service.dart`, `lib/ui/rig_bank_dialog.dart`), GitHub Actions CI & tagged release packaging workflow (`.github/workflows/ci.yml`), and the cross-platform beta smoke-test checklist ([docs/SMOKE_TEST.md](docs/SMOKE_TEST.md)) are in place with zero external runtime dependencies (96 passing local tests). GitHub Actions Windows/Android release builds and physical Windows / M-Vave IR Box hardware checks remain pending post-push CI and hardware verification. See [STATUS.md](STATUS.md) for the full roadmap.
+**Milestone 4E Complete (`v0.4.1+3` Linux AppImage Packaging)**: Pure-Dart DSP engine (`lib/dsp/` including `Float64` Transposed Direct Form II RBJ biquad HPF/LPF/3-band EQ in `lib/dsp/biquad_filter.dart`), cross-platform USB mass-storage & Android SAF USB-OTG scanner/sync (`lib/services/usb_drive_service.dart`, `lib/services/saf_bridge.dart`, `android/app/src/main/kotlin/io/github/bassmannate/baffle/SafUsbBridge.kt`), zero-dependency desktop native file/folder picker (`lib/services/desktop_picker_service.dart`), zero-dependency native desktop drag-and-drop (`lib/services/file_drop_service.dart`, Linux GTK3 `linux/runner/my_application.cc`, Windows Win32 `WM_DROPFILES` in `windows/runner/flutter_window.*`), SonicIR 11-slot studio UI with collapsible **Tone Shaping (HPF / LPF / EQ)** controls, Pre-Sync Preview & Backup Confirmation dialog (`lib/ui/sync_preview_dialog.dart`), bounded ring-buffer `DiagnosticLogger`, About & Tester Diagnostics dialog (`lib/ui/about_dialog.dart`), portable local **Rig Banks** preset storage (`lib/services/rig_bank_service.dart`, `lib/ui/rig_bank_dialog.dart`), GitHub Actions CI & tagged release packaging workflow (`.github/workflows/ci.yml` with Linux x86_64 `.AppImage` via `scripts/package_appimage.sh` alongside `.tar.gz`, Windows `.zip`, and Android `.apk`), and the cross-platform beta smoke-test checklist ([docs/SMOKE_TEST.md](docs/SMOKE_TEST.md)) are in place with zero external runtime dependencies. See [STATUS.md](STATUS.md) for the full roadmap.
