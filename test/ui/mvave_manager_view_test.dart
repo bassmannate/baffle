@@ -281,13 +281,23 @@ void main() {
       findsOneWidget,
     );
 
-    // Now test single-slot Restore from Backup -> restores original factory 0xFF bytes.
+    // Now test single-slot Restore from Backup -> clears prior Verified banner
+    // immediately and restores original factory 0xFF bytes.
     final restoreBtn = find.byKey(const ValueKey<String>('mvave_restore_slot_button'));
     await tester.ensureVisible(restoreBtn);
     await tester.tap(restoreBtn);
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey<String>('mvave_verified_flash_banner')),
+      findsNothing,
+    );
     await pumpUntilFound(
       tester,
       find.byKey(const ValueKey<String>('mvave_restore_confirm_dialog')),
+    );
+    expect(
+      find.byKey(const ValueKey<String>('mvave_verified_flash_banner')),
+      findsNothing,
     );
     expect(find.textContaining('"Live V30 IR" -> "Test 07"'), findsOneWidget);
     expect(find.text('0xFF (unchanged)'), findsOneWidget);
@@ -587,10 +597,112 @@ void main() {
       final connectBtn = find.byKey(const ValueKey<String>('mvave_connect_button'));
       await tester.ensureVisible(connectBtn);
       await tester.tap(connectBtn);
-      await pumpUntilReady(tester);
+      await pumpUntilFound(
+        tester,
+        find.byKey(const ValueKey<String>('mvave_slot_actions_bar')),
+      );
 
       expect(find.text('IR-BOX_010'), findsOneWidget);
+
+      final actionsBar = find.byKey(const ValueKey<String>('mvave_slot_actions_bar'));
+      final writeBtn = find.byKey(const ValueKey<String>('mvave_write_slot_button'));
+      final restoreBtn = find.byKey(const ValueKey<String>('mvave_restore_slot_button'));
+      expect(actionsBar, findsOneWidget);
+      expect(find.descendant(of: actionsBar, matching: writeBtn), findsOneWidget);
+      expect(find.descendant(of: actionsBar, matching: restoreBtn), findsOneWidget);
+      expect(find.text('Restore Slot from Backup...'), findsOneWidget);
+
+      // Still backup-gated before a verified backup exists.
+      expect(tester.widget<OutlinedButton>(restoreBtn).onPressed, isNull);
+
+      // Restore button fits cleanly inside the viewport width with zero overflow.
+      await tester.ensureVisible(restoreBtn);
+      await tester.pump();
+      final restoreRect = tester.getRect(restoreBtn);
+      expect(restoreRect.left, greaterThanOrEqualTo(0));
+      expect(restoreRect.right, lessThanOrEqualTo(size.width));
       expect(tester.takeException(), isNull);
     }
+  });
+
+  testWidgets('clears previous Verified on flash banner immediately when starting restore or new write', (tester) async {
+    setViewport(tester, const Size(1280, 800));
+    final fake = FakeMvaveTransport(
+      deviceName: 'IR-BOX_010',
+      initialActiveSlot: 6,
+      initialFlashSlots: _makeTestSlots(),
+    );
+    final backupService = MvaveBackupService(baseDirectoryOverride: backupDir);
+    await tester.runAsync(() async {
+      await backupService.writeBackup(
+        slotBlocks: List<Uint8List>.generate(32, (i) => fake.flashSlotBytes(i)),
+        deviceName: 'IR-BOX_010',
+        activeSlotIndex: 6,
+      );
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: MvaveManagerView(
+            transportFactory: () => fake,
+            backupService: backupService,
+            backupBaseDirectoryOverride: backupDir,
+            wavPickerOverride: () async => wavPath,
+          ),
+        ),
+      ),
+    );
+    await pumpUntilReady(tester);
+
+    await tester.tap(find.byKey(const ValueKey<String>('mvave_connect_button')));
+    await pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey<String>('mvave_restore_slot_button')),
+    );
+
+    // At 1280x800, Restore Slot from Backup... is visible above the fold without scrolling.
+    final restoreBtn = find.byKey(const ValueKey<String>('mvave_restore_slot_button'));
+    final restoreRect = tester.getRect(restoreBtn);
+    expect(restoreRect.top, greaterThanOrEqualTo(0));
+    expect(restoreRect.bottom, lessThanOrEqualTo(800));
+    expect(tester.widget<OutlinedButton>(restoreBtn).onPressed, isNotNull);
+
+    // Stage and write to produce a Verified on flash banner.
+    final loadWavBtn = find.byKey(const ValueKey<String>('mvave_load_wav_button'));
+    await tester.tap(loadWavBtn);
+    await pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey<String>('mvave_staged_badge')),
+    );
+    await tester.tap(find.byKey(const ValueKey<String>('mvave_write_slot_button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey<String>('mvave_write_confirm_button')));
+    await pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey<String>('mvave_verified_flash_banner')),
+    );
+    expect(find.byKey(const ValueKey<String>('mvave_verified_flash_banner')), findsOneWidget);
+
+    // Tapping Restore clears the previous Verified banner immediately (before
+    // backup verification / dialog confirmation finishes).
+    await tester.tap(restoreBtn);
+    await tester.pump();
+    expect(find.byKey(const ValueKey<String>('mvave_verified_flash_banner')), findsNothing);
+
+    await pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey<String>('mvave_restore_confirm_dialog')),
+    );
+    expect(find.byKey(const ValueKey<String>('mvave_verified_flash_banner')), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey<String>('mvave_restore_confirm_button')));
+    await pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey<String>('mvave_verified_flash_banner')),
+    );
+    expect(find.textContaining('Restored Slot 07'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

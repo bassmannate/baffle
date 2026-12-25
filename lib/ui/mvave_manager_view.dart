@@ -819,6 +819,13 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     }
   }
 
+  void _clearOperationFeedback() {
+    _verifiedFlashMessage = null;
+    _lastMismatch = null;
+    _errorMessage = null;
+    _statusMessage = null;
+  }
+
   void _discardStaged() {
     setState(() {
       _stagedIr = null;
@@ -854,6 +861,11 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     final options = _effectiveDspOptions();
     final targetSlot = _inspectedSlotIndex;
 
+    // Clear any stale feedback/mismatch banner from a previous operation
+    // immediately so an old "Verified on flash" banner never lingers behind
+    // the confirmation dialog or while a new write is in progress.
+    setState(_clearOperationFeedback);
+
     final confirmed = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
@@ -880,10 +892,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     setState(() {
       _isWritingSlot = true;
       _writeProgress = null;
-      _errorMessage = null;
-      _statusMessage = null;
-      _verifiedFlashMessage = null;
-      _lastMismatch = null;
+      _clearOperationFeedback();
     });
 
     try {
@@ -960,6 +969,11 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     }
 
     final targetSlot = _inspectedSlotIndex;
+
+    // Clear any stale feedback/mismatch banner from a previous operation
+    // immediately before backup verification, dialog confirmation, and restore.
+    setState(_clearOperationFeedback);
+
     final LoadedMvaveBackupSlot backupSlot;
     try {
       backupSlot = await _backupService.readVerifiedSlot(
@@ -994,10 +1008,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     setState(() {
       _isRestoringSlot = true;
       _writeProgress = null;
-      _errorMessage = null;
-      _statusMessage = null;
-      _verifiedFlashMessage = null;
-      _lastMismatch = null;
+      _clearOperationFeedback();
     });
 
     try {
@@ -1257,6 +1268,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         }
 
         // Narrow phone layout (< 900 px): single scrollable view, zero overflows.
+        // Place the inspected slot waveform and action bar right beneath the
+        // summary card so Load WAV / Write / Restore are immediately reachable.
         return CustomScrollView(
           slivers: <Widget>[
             SliverPadding(
@@ -1270,6 +1283,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                     feedback,
                     summaryCard,
                     const SizedBox(height: 8),
+                    _buildInspectorPanel(theme, scheme, compact: true),
+                    const SizedBox(height: 8),
                   ],
                 ),
               ),
@@ -1281,8 +1296,6 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: <Widget>[
-                    _buildInspectorPanel(theme, scheme, compact: true),
-                    const SizedBox(height: 12),
                     Text(
                       'PRESET SLOTS (01–32)',
                       style: theme.textTheme.labelMedium?.copyWith(
@@ -1988,10 +2001,10 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
           waveformWidget
         else
           ConstrainedBox(
-            constraints: const BoxConstraints(maxHeight: 265),
+            constraints: const BoxConstraints(maxHeight: 175),
             child: waveformWidget,
           ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 8),
         if (writeProgress != null) ...<Widget>[
           Container(
             key: const ValueKey<String>('mvave_write_progress_card'),
@@ -2021,7 +2034,74 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
               ],
             ),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
+        ],
+        if (block != null) ...<Widget>[
+          Container(
+            key: const ValueKey<String>('mvave_slot_actions_bar'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xFF141821),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: scheme.outlineVariant.withValues(alpha: 0.38),
+              ),
+            ),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: <Widget>[
+                OutlinedButton.icon(
+                  key: const ValueKey<String>('mvave_load_wav_button'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: canLoadWav ? _pickAndStageWav : null,
+                  icon: const Icon(Icons.audio_file_outlined, size: 16),
+                  label: const Text('Load WAV...'),
+                ),
+                FilledButton.icon(
+                  key: const ValueKey<String>('mvave_write_slot_button'),
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: canWrite ? _confirmAndWriteSlot : null,
+                  icon: const Icon(Icons.upload_file_outlined, size: 16),
+                  label: Text(
+                    _isWritingSlot ? 'Writing & Verifying...' : 'Write to Slot',
+                  ),
+                ),
+                OutlinedButton.icon(
+                  key: const ValueKey<String>('mvave_restore_slot_button'),
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: canRestore ? _confirmAndRestoreSlot : null,
+                  icon: const Icon(Icons.restore, size: 16),
+                  label: Text(
+                    _isRestoringSlot
+                        ? 'Restoring & Verifying...'
+                        : 'Restore Slot from Backup...',
+                  ),
+                ),
+                if (staged != null)
+                  TextButton.icon(
+                    key: const ValueKey<String>('mvave_discard_staged_button'),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: _isBusy ? null : _discardStaged,
+                    icon: const Icon(Icons.close, size: 16),
+                    label: const Text('Discard Staged'),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
         ],
         Container(
           key: const ValueKey<String>('mvave_slot_metadata_card'),
@@ -2156,46 +2236,6 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                     height: 0,
                     key: const ValueKey<String>('mvave_slot_name_error'),
                   ),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: <Widget>[
-                    OutlinedButton.icon(
-                      key: const ValueKey<String>('mvave_load_wav_button'),
-                      onPressed: canLoadWav ? _pickAndStageWav : null,
-                      icon: const Icon(Icons.audio_file_outlined, size: 17),
-                      label: const Text('Load WAV...'),
-                    ),
-                    if (staged != null)
-                      TextButton.icon(
-                        key: const ValueKey<String>('mvave_discard_staged_button'),
-                        onPressed: _isBusy ? null : _discardStaged,
-                        icon: const Icon(Icons.close, size: 16),
-                        label: const Text('Discard Staged'),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                FilledButton.icon(
-                  key: const ValueKey<String>('mvave_write_slot_button'),
-                  onPressed: canWrite ? _confirmAndWriteSlot : null,
-                  icon: const Icon(Icons.upload_file_outlined, size: 18),
-                  label: Text(
-                    _isWritingSlot ? 'Writing & Verifying...' : 'Write to Slot',
-                  ),
-                ),
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  key: const ValueKey<String>('mvave_restore_slot_button'),
-                  onPressed: canRestore ? _confirmAndRestoreSlot : null,
-                  icon: const Icon(Icons.restore, size: 17),
-                  label: Text(
-                    _isRestoringSlot
-                        ? 'Restoring & Verifying...'
-                        : 'Restore Slot from Backup...',
-                  ),
-                ),
               ] else if (_isInspectingSlot)
                 Text(
                   'Reading 8,192-byte preset block...',
