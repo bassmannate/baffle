@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../dsp/biquad_filter.dart';
 import '../../dsp/ir_processor.dart';
+import 'biquad_curve_view.dart';
 
 /// Studio control bar for configuring batch DSP conversion options (including
 /// collapsible companion HPF / LPF / 3-band EQ tone shaping) and importing
@@ -19,6 +20,7 @@ class DspControlBar extends StatefulWidget {
     required this.onBatchImport,
     this.isDesktop = true,
     this.onImportFolder,
+    this.targetSampleRate,
   });
 
   final IrProcessingOptions options;
@@ -31,6 +33,7 @@ class DspControlBar extends StatefulWidget {
   final VoidCallback onBatchImport;
   final bool isDesktop;
   final VoidCallback? onImportFolder;
+  final int? targetSampleRate;
 
   @override
   State<DspControlBar> createState() => _DspControlBarState();
@@ -533,7 +536,7 @@ class _DspControlBarState extends State<DspControlBar> {
           ),
           child: ConstrainedBox(
             constraints: BoxConstraints(
-              maxHeight: isNarrow ? 210 : 260,
+              maxHeight: isNarrow ? 230 : 265,
             ),
             child: SingleChildScrollView(
               child: Column(
@@ -592,6 +595,17 @@ class _DspControlBarState extends State<DspControlBar> {
                         label: const Text('Reset / Bypass'),
                       ),
                     ],
+                  ),
+                  const SizedBox(height: 8),
+
+                  // Live RBJ biquad magnitude-response curve preview
+                  BiquadCurveView(
+                    settings: tone,
+                    sampleRate:
+                        (widget.targetSampleRate ??
+                                widget.options.targetSampleRate)
+                            .toDouble(),
+                    height: isNarrow ? 88.0 : 94.0,
                   ),
                   const SizedBox(height: 10),
 

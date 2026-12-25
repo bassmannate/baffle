@@ -15,6 +15,8 @@ class SlotTile extends StatelessWidget {
     required this.onAssignWav,
     required this.onRename,
     required this.onClear,
+    this.isSelected = false,
+    this.onSelect,
   });
 
   final int index;
@@ -24,6 +26,8 @@ class SlotTile extends StatelessWidget {
   final VoidCallback onAssignWav;
   final VoidCallback onRename;
   final VoidCallback onClear;
+  final bool isSelected;
+  final VoidCallback? onSelect;
 
   @override
   Widget build(BuildContext context) {
@@ -58,92 +62,109 @@ class SlotTile extends StatelessWidget {
       decoration: BoxDecoration(
         color: slot.status == SlotStatus.corrupt
             ? scheme.errorContainer.withValues(alpha: 0.22)
-            : slot.isEmpty
-                ? const Color(0xFF151820)
-                : const Color(0xFF1B1F29),
+            : isSelected
+                ? const Color(0xFF212736)
+                : slot.isEmpty
+                    ? const Color(0xFF151820)
+                    : const Color(0xFF1B1F29),
         borderRadius: BorderRadius.circular(10),
         border: Border.all(
+          width: isSelected ? 1.4 : 1.0,
           color: slot.status == SlotStatus.corrupt
-              ? scheme.error.withValues(alpha: 0.5)
-              : slot.status == SlotStatus.pendingConvert
-                  ? scheme.primary.withValues(alpha: 0.45)
-                  : scheme.outlineVariant.withValues(alpha: 0.3),
+              ? scheme.error.withValues(alpha: isSelected ? 0.85 : 0.5)
+              : isSelected
+                  ? scheme.secondary.withValues(alpha: 0.72)
+                  : slot.status == SlotStatus.pendingConvert
+                      ? scheme.primary.withValues(alpha: 0.45)
+                      : scheme.outlineVariant.withValues(alpha: 0.3),
         ),
       ),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         child: Row(
           children: <Widget>[
-            // Two-digit slot badge (01–11)
-            Container(
-              width: 40,
-              height: 34,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: slot.isActive
-                    ? scheme.primary.withValues(alpha: 0.18)
-                    : const Color(0xFF232834),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: slot.isActive
-                      ? scheme.primary.withValues(alpha: 0.5)
-                      : scheme.outlineVariant.withValues(alpha: 0.35),
-                ),
-              ),
-              child: Text(
-                slot.formattedSlotNumber,
-                style: theme.textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w700,
-                  color: slot.isActive
-                      ? scheme.primary
-                      : scheme.onSurfaceVariant,
-                  fontFeatures: const <FontFeature>[
-                    FontFeature.tabularFigures(),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(width: 12),
-
-            // Clean IR name + subtitle (clickable to rename when active)
+            // Selectable slot badge + IR name + subtitle (tap to inspect
+            // waveform; double-tap or edit icon to rename active slot)
             Expanded(
               child: InkWell(
-                onTap: (!isBusy && slot.isActive) ? onRename : null,
-                borderRadius: BorderRadius.circular(6),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      Text(
-                        slot.isEmpty
-                            ? 'Empty Slot ${slot.formattedSlotNumber}'
-                            : slot.displayName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyLarge?.copyWith(
-                          fontWeight: slot.isEmpty
-                              ? FontWeight.w400
-                              : FontWeight.w600,
-                          color: slot.isEmpty
-                              ? scheme.onSurfaceVariant.withValues(alpha: 0.7)
-                              : scheme.onSurface,
+                onTap: onSelect,
+                onDoubleTap: (!isBusy && slot.isActive) ? onRename : null,
+                borderRadius: BorderRadius.circular(8),
+                child: Row(
+                  children: <Widget>[
+                    // Two-digit slot badge (01–11)
+                    Container(
+                      width: 40,
+                      height: 34,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: slot.isActive
+                            ? scheme.primary.withValues(alpha: 0.18)
+                            : const Color(0xFF232834),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: isSelected
+                              ? scheme.secondary.withValues(alpha: 0.7)
+                              : slot.isActive
+                                  ? scheme.primary.withValues(alpha: 0.5)
+                                  : scheme.outlineVariant.withValues(alpha: 0.35),
                         ),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        subtitleText,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: slot.status == SlotStatus.corrupt
-                              ? scheme.error
+                      child: Text(
+                        slot.formattedSlotNumber,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          color: slot.isActive
+                              ? scheme.primary
                               : scheme.onSurfaceVariant,
+                          fontFeatures: const <FontFeature>[
+                            FontFeature.tabularFigures(),
+                          ],
                         ),
                       ),
-                    ],
-                  ),
+                    ),
+                    const SizedBox(width: 12),
+
+                    // Clean IR name + subtitle
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Text(
+                              slot.isEmpty
+                                  ? 'Empty Slot ${slot.formattedSlotNumber}'
+                                  : slot.displayName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodyLarge?.copyWith(
+                                fontWeight: slot.isEmpty
+                                    ? FontWeight.w400
+                                    : FontWeight.w600,
+                                color: slot.isEmpty
+                                    ? scheme.onSurfaceVariant
+                                        .withValues(alpha: 0.7)
+                                    : scheme.onSurface,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              subtitleText,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: slot.status == SlotStatus.corrupt
+                                    ? scheme.error
+                                    : scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),

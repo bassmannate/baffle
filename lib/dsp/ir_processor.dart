@@ -176,37 +176,17 @@ class IrProcessor {
         targetSampleRate: options.targetSampleRate,
       );
 
-      // 4. Apply optional tone-shaping filters at target rate before truncation
-      //    and fade-out (skipped completely when bypassed for bit-exact output).
+      // 4–7. Apply optional tone-shaping, truncate/pad, conditional fade-out,
+      //      and volume normalization.
       final bool toneShapingApplied = !options.toneShaping.isBypassed;
-      final Float64List shaped;
-      if (toneShapingApplied) {
-        final filtered = applyToneShaping(
-          resampled,
-          options.targetSampleRate.toDouble(),
-          options.toneShaping,
-        );
-        shaped =
-            filtered is Float64List ? filtered : Float64List.fromList(filtered);
-      } else {
-        shaped = resampled;
-      }
-
-      // 5. Truncate or zero-pad to targetLengthSamples.
-      final bool wasTruncated = shaped.length > options.targetLengthSamples;
-      final Float64List sized = _truncateOrPad(
-        shaped,
-        options.targetLengthSamples,
-      );
-
-      // 6. Apply raised-cosine fade-out taper only when truncated.
+      final bool wasTruncated = resampled.length > options.targetLengthSamples;
       final bool fadeApplied = wasTruncated && options.fadeOutSamples > 0;
-      if (fadeApplied) {
-        _applyCosineFadeOut(sized, options.fadeOutSamples);
-      }
-
-      // 7. Normalize volume (with mandatory peak-clip safety on RMS mode).
-      final normResult = _normalize(sized, options);
+      final _PostResampleOutcome postResample = _processResampled(
+        resampled,
+        options,
+      );
+      final Float64List sized = postResample.samples;
+      final normResult = postResample.normalization;
 
       // 8. Encode to 24-bit mono WAV.
       final Uint8List wavBytes = encoder.encode(
@@ -262,6 +242,53 @@ class IrProcessor {
       );
       rethrow;
     }
+  }
+
+  /// Applies the post-resample pipeline stages (optional tone shaping,
+  /// truncation/zero-padding, conditional cosine tail fade-out, and
+  /// normalization) to already-resampled mono samples without WAV encoding or
+  /// diagnostic log output. Useful for real-time UI waveform previews.
+  Float64List shapeAndNormalizeSamples(
+    Float64List resampledSamples, {
+    IrProcessingOptions options = const IrProcessingOptions(),
+  }) {
+    _validateOptions(options);
+    return _processResampled(resampledSamples, options).samples;
+  }
+
+  static _PostResampleOutcome _processResampled(
+    Float64List resampled,
+    IrProcessingOptions options,
+  ) {
+    final bool toneShapingApplied = !options.toneShaping.isBypassed;
+    final Float64List shaped;
+    if (toneShapingApplied) {
+      final filtered = applyToneShaping(
+        resampled,
+        options.targetSampleRate.toDouble(),
+        options.toneShaping,
+      );
+      shaped =
+          filtered is Float64List ? filtered : Float64List.fromList(filtered);
+    } else {
+      shaped = resampled;
+    }
+
+    final bool wasTruncated = shaped.length > options.targetLengthSamples;
+    final Float64List sized = _truncateOrPad(
+      shaped,
+      options.targetLengthSamples,
+    );
+
+    if (wasTruncated && options.fadeOutSamples > 0) {
+      _applyCosineFadeOut(sized, options.fadeOutSamples);
+    }
+
+    final normResult = _normalize(sized, options);
+    return _PostResampleOutcome(
+      samples: sized,
+      normalization: normResult,
+    );
   }
 
   static void _validateOptions(IrProcessingOptions options) {
@@ -399,5 +426,15 @@ class _NormalizationOutcome {
 
   final double appliedGainLinear;
   final bool peakLimiterEngaged;
+}
+
+class _PostResampleOutcome {
+  const _PostResampleOutcome({
+    required this.samples,
+    required this.normalization,
+  });
+
+  final Float64List samples;
+  final _NormalizationOutcome normalization;
 }
 

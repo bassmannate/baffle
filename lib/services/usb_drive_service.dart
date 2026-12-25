@@ -2108,6 +2108,42 @@ class UsbDriveService {
     return trimmed;
   }
 
+  /// Reads raw bytes for a root file [fileName] on [drivePath] (supporting both
+  /// desktop `dart:io` folders and Android SAF tree URIs), returning `null` if
+  /// the file cannot be located or read.
+  Future<Uint8List?> readDriveFileBytes(
+    String drivePath,
+    String fileName,
+  ) async {
+    final normalizedPath = _normalizeDirectoryPath(drivePath);
+    if (normalizedPath.isEmpty || fileName.isEmpty) {
+      return null;
+    }
+    try {
+      if (SafBridge.isSafUri(normalizedPath)) {
+        final entries = await _safBridge.listSafTreeChildren(normalizedPath);
+        final lowerTarget = fileName.toLowerCase();
+        for (final entry in entries) {
+          if (!entry.isDirectory && entry.name.toLowerCase() == lowerTarget) {
+            return await _safBridge.readSafDocumentBytes(
+              normalizedPath,
+              entry.documentId,
+            );
+          }
+        }
+        return null;
+      }
+
+      final file = File(_joinPath(normalizedPath, fileName));
+      if (!await file.exists()) {
+        return null;
+      }
+      return await file.readAsBytes();
+    } catch (_) {
+      return null;
+    }
+  }
+
   static String _joinPath(String dir, String child) {
     if (dir.endsWith('/') || dir.endsWith('\\')) {
       return '$dir$child';

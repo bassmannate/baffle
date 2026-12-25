@@ -671,19 +671,19 @@ class ToneShapingSettings {
   String toString() => 'ToneShapingSettings(${describeActiveSummary()})';
 }
 
-/// Applies the configured HPF, LPF, and 3-band EQ stages in `Float64` precision.
+/// Builds the ordered cascade of active RBJ [BiquadFilter] stages for
+/// [settings] at [sampleRate].
 ///
-/// Returns [samples] unchanged when [settings.isBypassed] is `true` or when
-/// [samples] is empty. Otherwise returns a new [Float64List] containing the
-/// cascaded biquad output.
-List<double> applyToneShaping(
-  List<double> samples,
+/// Returns an empty list when [settings.isBypassed] is `true`. Both audio
+/// processing ([applyToneShaping]) and frequency-response visualization reuse
+/// this exact stage list and RBJ coefficient calculation.
+List<BiquadFilter> buildToneShapingFilters(
   double sampleRate,
   ToneShapingSettings settings,
 ) {
   settings.validate();
-  if (settings.isBypassed || samples.isEmpty) {
-    return samples;
+  if (settings.isBypassed) {
+    return const <BiquadFilter>[];
   }
 
   final filters = <BiquadFilter>[];
@@ -738,6 +738,26 @@ List<double> applyToneShaping(
       ),
     );
   }
+
+  return filters;
+}
+
+/// Applies the configured HPF, LPF, and 3-band EQ stages in `Float64` precision.
+///
+/// Returns [samples] unchanged when [settings.isBypassed] is `true` or when
+/// [samples] is empty. Otherwise returns a new [Float64List] containing the
+/// cascaded biquad output.
+List<double> applyToneShaping(
+  List<double> samples,
+  double sampleRate,
+  ToneShapingSettings settings,
+) {
+  settings.validate();
+  if (settings.isBypassed || samples.isEmpty) {
+    return samples;
+  }
+
+  final filters = buildToneShapingFilters(sampleRate, settings);
 
   if (filters.isEmpty) {
     return samples;

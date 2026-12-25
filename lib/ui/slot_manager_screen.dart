@@ -1,10 +1,14 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
 import '../core/app_info.dart';
 import '../dsp/ir_processor.dart';
+import '../dsp/resampler.dart';
+import '../dsp/wav_codec.dart';
+import '../dsp/waveform_preview.dart';
 import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
 import '../services/desktop_picker_service.dart';
@@ -17,6 +21,7 @@ import 'about_dialog.dart';
 import 'rig_bank_dialog.dart';
 import 'sync_preview_dialog.dart';
 import 'widgets/dsp_control_bar.dart';
+import 'widgets/ir_waveform_preview.dart';
 import 'widgets/slot_tile.dart';
 
 /// Injectable filesystem check resolving whether [path] refers to a directory.
@@ -64,6 +69,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   bool _isHandlingDrop = false;
   Timer? _drivePollTimer;
 
+  final GlobalKey _dspControlBarKey = GlobalKey();
   DeviceProfile _selectedProfile = DeviceProfile.defaultProfile;
   List<DetectedDrive> _detectedDrives = const <DetectedDrive>[];
   String? _selectedDrivePath;
@@ -78,6 +84,27 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   IrProcessingOptions _dspOptions = const IrProcessingOptions();
   bool _fadeOutEnabled = true;
   int _fadeOutSamples = 48;
+
+  // Selected slot & cached IR waveform preview state.
+  static const WavDecoder _previewDecoder = WavDecoder();
+  static const WindowedSincResampler _previewResampler =
+      WindowedSincResampler();
+  late final IrProcessor _previewProcessor = IrProcessor(
+    logger: DiagnosticLogger(capacity: 1),
+  );
+  int _selectedSlotIndex = 0;
+  WaveformDisplayMode _waveformDisplayMode = WaveformDisplayMode.shaped;
+  bool _compactWaveformExpanded = true;
+  int _waveformLoadToken = 0;
+  String? _cachedWaveformSourceKey;
+  WavAudio? _cachedRawAudio;
+  Float64List? _cachedResampledSamples;
+  int? _cachedResampledRate;
+  WaveformPreviewData? _shapedWaveformPreview;
+  WaveformPreviewData? _rawWaveformPreview;
+  bool _isLoadingWaveform = false;
+  String? _waveformUnavailableReason;
+  String? _waveformSourceSummary;
 
   bool _isDetectingDrives = false;
   bool _isPollingDrives = false;
@@ -150,6 +177,318 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
 
   List<IrSlot> _createEmptySlots(int count) {
     return List<IrSlot>.generate(count, (i) => IrSlot.empty(i + 1));
+  }
+
+  IrProcessingOptions _effectiveDspOptions() {
+    return _dspOptions.copyWith(
+      targetSampleRate: _selectedProfile.sampleRate,
+      targetLengthSamples: _selectedProfile.sampleLength,
+      fadeOutSamples: _fadeOutEnabled ? _fadeOutSamples : 0,
+    );
+  }
+
+  static String _formatKhz(int sampleRate) {
+    final khz = sampleRate / 1000.0;
+    if ((khz - khz.roundToDouble()).abs() < 0.01) {
+      return '${khz.round()} kHz';
+    }
+    return '${khz.toStringAsFixed(1)} kHz';
+  }
+
+  void _clearWaveformPreviewState() {
+    _waveformLoadToken++;
+    _cachedWaveformSourceKey = null;
+    _cachedRawAudio = null;
+    _cachedResampledSamples = null;
+    _cachedResampledRate = null;
+    _shapedWaveformPreview = null;
+    _rawWaveformPreview = null;
+    _isLoadingWaveform = false;
+    _waveformUnavailableReason = null;
+    _waveformSourceSummary = null;
+  }
+
+  void _ensurePreferredSlotSelection({bool preferActiveIfCurrentEmpty = false}) {
+    if (_slots.isEmpty) {
+      _selectedSlotIndex = 0;
+      return;
+    }
+    _selectedSlotIndex = _selectedSlotIndex.clamp(0, _slots.length - 1);
+    if (preferActiveIfCurrentEmpty && _slots[_selectedSlotIndex].isEmpty) {
+      final firstActive = _slots.indexWhere((s) => s.isActive);
+      if (firstActive != -1) {
+        _selectedSlotIndex = firstActive;
+      }
+    }
+  }
+
+  void _selectSlot(int index) {
+    if (index < 0 || index >= _slots.length) {
+      return;
+    }
+    if (_selectedSlotIndex == index) {
+      return;
+    }
+    setState(() {
+      _selectedSlotIndex = index;
+    });
+    _refreshSelectedSlotWaveform();
+  }
+
+  void _recomputeShapedWaveformFromCache() {
+    if (_slots.isEmpty) {
+      return;
+    }
+    final slot = _slots[_selectedSlotIndex.clamp(0, _slots.length - 1)];
+    if (slot.status != SlotStatus.pendingConvert ||
+        slot.sourceFilePath == null) {
+      return;
+    }
+    final expectedKey = 'pending:${slot.sourceFilePath}';
+    if (_cachedWaveformSourceKey != expectedKey ||
+        _cachedResampledSamples == null ||
+        _cachedResampledRate != _selectedProfile.sampleRate) {
+      _refreshSelectedSlotWaveform();
+      return;
+    }
+
+    try {
+      final shapedSamples = _previewProcessor.shapeAndNormalizeSamples(
+        _cachedResampledSamples!,
+        options: _effectiveDspOptions(),
+      );
+      final shapedPreview = WaveformPreview.build(
+        shapedSamples,
+        sampleRate: _selectedProfile.sampleRate,
+      );
+      setState(() {
+        _shapedWaveformPreview = shapedPreview;
+      });
+    } catch (_) {
+      // Keep last valid preview if transient invalid options occur.
+    }
+  }
+
+  void _refreshSelectedSlotWaveform({bool forceReload = false}) {
+    if (_slots.isEmpty) {
+      setState(_clearWaveformPreviewState);
+      return;
+    }
+    final slot = _slots[_selectedSlotIndex.clamp(0, _slots.length - 1)];
+
+    if (slot.isEmpty) {
+      setState(_clearWaveformPreviewState);
+      return;
+    }
+
+    if (slot.status == SlotStatus.corrupt) {
+      setState(() {
+        _clearWaveformPreviewState();
+        _waveformUnavailableReason =
+            slot.errorMessage ?? 'Corrupt or unreadable WAV file';
+      });
+      return;
+    }
+
+    if (slot.status == SlotStatus.pendingConvert &&
+        slot.sourceFilePath != null) {
+      final sourceKey = 'pending:${slot.sourceFilePath}';
+      if (!forceReload &&
+          _cachedWaveformSourceKey == sourceKey &&
+          _cachedRawAudio != null &&
+          _cachedResampledSamples != null &&
+          _cachedResampledRate == _selectedProfile.sampleRate) {
+        _recomputeShapedWaveformFromCache();
+        return;
+      }
+
+      final token = ++_waveformLoadToken;
+      setState(() {
+        _isLoadingWaveform = true;
+        _waveformUnavailableReason = null;
+      });
+      unawaited(
+        _loadPendingSlotWaveform(
+          token: token,
+          sourceKey: sourceKey,
+          filePath: slot.sourceFilePath!,
+          targetSampleRate: _selectedProfile.sampleRate,
+        ),
+      );
+      return;
+    }
+
+    if ((slot.status == SlotStatus.onPedal ||
+            slot.status == SlotStatus.renamed) &&
+        slot.existingDriveFileName != null) {
+      final drivePath = _pathController.text.trim();
+      final sourceKey = 'drive:$drivePath:${slot.existingDriveFileName}';
+      if (!forceReload &&
+          _cachedWaveformSourceKey == sourceKey &&
+          _shapedWaveformPreview != null) {
+        return;
+      }
+
+      final token = ++_waveformLoadToken;
+      setState(() {
+        _isLoadingWaveform = true;
+        _waveformUnavailableReason = null;
+      });
+      unawaited(
+        _loadDriveSlotWaveform(
+          token: token,
+          sourceKey: sourceKey,
+          drivePath: drivePath,
+          fileName: slot.existingDriveFileName!,
+        ),
+      );
+      return;
+    }
+
+    setState(_clearWaveformPreviewState);
+  }
+
+  Future<void> _loadPendingSlotWaveform({
+    required int token,
+    required String sourceKey,
+    required String filePath,
+    required int targetSampleRate,
+  }) async {
+    try {
+      final file = File(filePath);
+      if (!await file.exists()) {
+        if (!mounted || token != _waveformLoadToken) return;
+        setState(() {
+          _cachedWaveformSourceKey = sourceKey;
+          _cachedRawAudio = null;
+          _cachedResampledSamples = null;
+          _cachedResampledRate = null;
+          _shapedWaveformPreview = null;
+          _rawWaveformPreview = null;
+          _isLoadingWaveform = false;
+          _waveformUnavailableReason = 'Source WAV file is not readable on disk';
+          _waveformSourceSummary = null;
+        });
+        return;
+      }
+
+      final bytes = await file.readAsBytes();
+      if (!mounted || token != _waveformLoadToken) return;
+
+      final raw = _previewDecoder.decode(bytes);
+      final resampled = _previewResampler.resample(
+        raw.samples,
+        inputSampleRate: raw.sampleRate,
+        targetSampleRate: targetSampleRate,
+      );
+      final rawPreview = WaveformPreview.build(
+        raw.samples,
+        sampleRate: raw.sampleRate,
+      );
+      final shapedSamples = _previewProcessor.shapeAndNormalizeSamples(
+        resampled,
+        options: _effectiveDspOptions(),
+      );
+      final shapedPreview = WaveformPreview.build(
+        shapedSamples,
+        sampleRate: targetSampleRate,
+      );
+      final chText = raw.originalChannels == 1
+          ? 'Mono'
+          : '${raw.originalChannels}ch';
+      final summary =
+          'Source: ${_formatKhz(raw.sampleRate)} · ${raw.originalBitDepth}-bit · $chText';
+
+      if (!mounted || token != _waveformLoadToken) return;
+      setState(() {
+        _cachedWaveformSourceKey = sourceKey;
+        _cachedRawAudio = raw;
+        _cachedResampledSamples = resampled;
+        _cachedResampledRate = targetSampleRate;
+        _rawWaveformPreview = rawPreview;
+        _shapedWaveformPreview = shapedPreview;
+        _isLoadingWaveform = false;
+        _waveformUnavailableReason = null;
+        _waveformSourceSummary = summary;
+      });
+    } catch (_) {
+      if (!mounted || token != _waveformLoadToken) return;
+      setState(() {
+        _cachedWaveformSourceKey = sourceKey;
+        _cachedRawAudio = null;
+        _cachedResampledSamples = null;
+        _cachedResampledRate = null;
+        _rawWaveformPreview = null;
+        _shapedWaveformPreview = null;
+        _isLoadingWaveform = false;
+        _waveformUnavailableReason = 'Could not decode source WAV';
+        _waveformSourceSummary = null;
+      });
+    }
+  }
+
+  Future<void> _loadDriveSlotWaveform({
+    required int token,
+    required String sourceKey,
+    required String drivePath,
+    required String fileName,
+  }) async {
+    try {
+      final bytes = await _driveService.readDriveFileBytes(drivePath, fileName);
+      if (!mounted || token != _waveformLoadToken) return;
+
+      if (bytes == null || bytes.isEmpty) {
+        setState(() {
+          _cachedWaveformSourceKey = sourceKey;
+          _cachedRawAudio = null;
+          _cachedResampledSamples = null;
+          _cachedResampledRate = null;
+          _rawWaveformPreview = null;
+          _shapedWaveformPreview = null;
+          _isLoadingWaveform = false;
+          _waveformUnavailableReason = 'Could not read WAV from pedal drive';
+          _waveformSourceSummary = null;
+        });
+        return;
+      }
+
+      final decoded = _previewDecoder.decode(bytes);
+      final preview = WaveformPreview.build(
+        decoded.samples,
+        sampleRate: decoded.sampleRate,
+      );
+      final chText = decoded.originalChannels == 1
+          ? 'Mono'
+          : '${decoded.originalChannels}ch';
+      final summary =
+          'Pedal file: ${_formatKhz(decoded.sampleRate)} · ${decoded.originalBitDepth}-bit · $chText';
+
+      if (!mounted || token != _waveformLoadToken) return;
+      setState(() {
+        _cachedWaveformSourceKey = sourceKey;
+        _cachedRawAudio = null;
+        _cachedResampledSamples = null;
+        _cachedResampledRate = null;
+        _rawWaveformPreview = null;
+        _shapedWaveformPreview = preview;
+        _isLoadingWaveform = false;
+        _waveformUnavailableReason = null;
+        _waveformSourceSummary = summary;
+      });
+    } catch (_) {
+      if (!mounted || token != _waveformLoadToken) return;
+      setState(() {
+        _cachedWaveformSourceKey = sourceKey;
+        _cachedRawAudio = null;
+        _cachedResampledSamples = null;
+        _cachedResampledRate = null;
+        _rawWaveformPreview = null;
+        _shapedWaveformPreview = null;
+        _isLoadingWaveform = false;
+        _waveformUnavailableReason = 'Could not decode pedal WAV';
+        _waveformSourceSummary = null;
+      });
+    }
   }
 
   static bool _driveListsEqual(
@@ -230,6 +569,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
             _pathController.clear();
           }
           _slots = _createEmptySlots(_selectedProfile.slotCount);
+          _selectedSlotIndex = 0;
+          _clearWaveformPreviewState();
           _displacedRootWavs = const <String>[];
           _corruptFiles = const <String>[];
           _foundIndexFiles = const <String>[];
@@ -371,6 +712,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
           _selectedDrivePath = null;
           _pathController.clear();
           _slots = _createEmptySlots(_selectedProfile.slotCount);
+          _selectedSlotIndex = 0;
+          _clearWaveformPreviewState();
           _displacedRootWavs = const <String>[];
           _corruptFiles = const <String>[];
           _foundIndexFiles = const <String>[];
@@ -412,10 +755,12 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       if (!mounted) return;
       setState(() {
         _slots = result.slots;
+        _ensurePreferredSlotSelection(preferActiveIfCurrentEmpty: true);
         _displacedRootWavs = result.displacedRootWavs;
         _corruptFiles = result.corruptFiles;
         _foundIndexFiles = result.foundIndexFiles;
       });
+      _refreshSelectedSlotWaveform(forceReload: true);
     } on FileSystemException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -475,9 +820,11 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         status: SlotStatus.pendingConvert,
         errorMessage: null,
       );
+      _selectedSlotIndex = slotIndex;
       _statusBannerMessage = null;
       _errorBannerMessage = null;
     });
+    _refreshSelectedSlotWaveform(forceReload: true);
   }
 
   Future<bool> _confirmReplaceWhenSlotsFull({String? message}) async {
@@ -912,6 +1259,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
 
     setState(() {
       _slots = updated;
+      _ensurePreferredSlotSelection(preferActiveIfCurrentEmpty: true);
       _statusBannerMessage = null;
       if (skippedCount > 0) {
         _errorBannerMessage =
@@ -920,6 +1268,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         _errorBannerMessage = null;
       }
     });
+    _refreshSelectedSlotWaveform(forceReload: true);
     return assignedCount;
   }
 
@@ -941,6 +1290,9 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         existingFileSizeBytes: null,
       );
     });
+    if (_selectedSlotIndex == slotIndex) {
+      _refreshSelectedSlotWaveform(forceReload: true);
+    }
   }
 
   void _onReorderItem(int oldIndex, int newIndex) {
@@ -952,7 +1304,17 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       final moved = reordered.removeAt(oldIndex);
       reordered.insert(newIndex, moved);
       _slots = _renumberAndRecomputeStatuses(reordered);
+      if (_selectedSlotIndex == oldIndex) {
+        _selectedSlotIndex = newIndex;
+      } else if (oldIndex < _selectedSlotIndex &&
+          newIndex >= _selectedSlotIndex) {
+        _selectedSlotIndex--;
+      } else if (oldIndex > _selectedSlotIndex &&
+          newIndex <= _selectedSlotIndex) {
+        _selectedSlotIndex++;
+      }
     });
+    _refreshSelectedSlotWaveform();
   }
 
   List<IrSlot> _renumberAndRecomputeStatuses(List<IrSlot> list) {
@@ -1037,6 +1399,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     final bank = selection.loadedBank.bank;
     setState(() {
       _slots = selection.loadedBank.slots;
+      _ensurePreferredSlotSelection(preferActiveIfCurrentEmpty: true);
       _dspOptions = _dspOptions.copyWith(toneShaping: bank.toneShaping);
       _displacedRootWavs = const <String>[];
       _corruptFiles = const <String>[];
@@ -1046,6 +1409,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
           ? null
           : 'Loaded Rig Bank "${bank.name}" (${bank.occupiedSlotCount}/${_selectedProfile.slotCount} slots). Click Sync to Pedal to write to hardware.';
     });
+    _refreshSelectedSlotWaveform(forceReload: true);
 
     if (selection.syncImmediately && drivePath.isNotEmpty) {
       await _syncToPedal();
@@ -1185,6 +1549,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       setState(() {
         _lastSyncResult = result;
         _slots = refreshedScan.slots;
+        _ensurePreferredSlotSelection(preferActiveIfCurrentEmpty: true);
         _displacedRootWavs = refreshedScan.displacedRootWavs;
         _corruptFiles = refreshedScan.corruptFiles;
         _foundIndexFiles = refreshedScan.foundIndexFiles;
@@ -1192,6 +1557,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         _syncProgressMessage = null;
         _syncProgressValue = null;
       });
+      _refreshSelectedSlotWaveform(forceReload: true);
 
       await _showPostSyncDialog(result);
     } catch (e) {
@@ -1309,35 +1675,145 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       body: LayoutBuilder(
         builder: (context, viewportConstraints) {
           final isCompactViewport = viewportConstraints.maxWidth < 720;
+          final isWideDesktop = viewportConstraints.maxWidth >= 960;
+          final selectedSlot = _slots.isNotEmpty
+              ? _slots[_selectedSlotIndex.clamp(0, _slots.length - 1)]
+              : IrSlot.empty(1);
           final topControls = Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               _buildTopHeader(theme, scheme),
               if (_isAndroid) _buildAndroidSafControlBar(theme, scheme),
               DspControlBar(
+                key: _dspControlBarKey,
                 options: _dspOptions,
                 fadeOutEnabled: _fadeOutEnabled,
                 fadeOutSamples: _fadeOutSamples,
                 isBusy: _isBusy,
                 isDesktop: _isDesktop,
-                onOptionsChanged: (next) => setState(() => _dspOptions = next),
-                onFadeOutEnabledChanged: (enabled) =>
-                    setState(() => _fadeOutEnabled = enabled),
-                onFadeOutSamplesChanged: (samples) =>
-                    setState(() => _fadeOutSamples = samples),
+                targetSampleRate: _selectedProfile.sampleRate,
+                onOptionsChanged: (next) {
+                  setState(() => _dspOptions = next);
+                  _recomputeShapedWaveformFromCache();
+                },
+                onFadeOutEnabledChanged: (enabled) {
+                  setState(() => _fadeOutEnabled = enabled);
+                  _recomputeShapedWaveformFromCache();
+                },
+                onFadeOutSamplesChanged: (samples) {
+                  setState(() => _fadeOutSamples = samples);
+                  _recomputeShapedWaveformFromCache();
+                },
                 onBatchImport: _batchImportWavs,
                 onImportFolder: _isDesktop ? _importFolderWavs : null,
               ),
             ],
           );
 
+          final slotListSection = Column(
+            children: <Widget>[
+              // Slot list header bar
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(18, 10, 18, 4),
+                child: Wrap(
+                  spacing: 12,
+                  runSpacing: 4,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        Text(
+                          'DIAL SLOTS (01–${_selectedProfile.slotCount.toString().padLeft(2, '0')})',
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            letterSpacing: 0.8,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        if (_foundIndexFiles.isNotEmpty)
+                          Text(
+                            'Index cache detected: ${_foundIndexFiles.join(', ')} (auto-cleared on sync)',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                    ),
+                    Text(
+                      'Tap slot to preview · Drag handle to reorder',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+              Expanded(
+                child: ReorderableListView.builder(
+                  key: const ValueKey<String>('slots_reorderable_list'),
+                  padding: const EdgeInsets.only(top: 4, bottom: 16),
+                  buildDefaultDragHandles: false,
+                  itemCount: _slots.length,
+                  onReorderItem: _onReorderItem,
+                  itemBuilder: (context, index) {
+                    final slot = _slots[index];
+                    return SlotTile(
+                      key: ValueKey<String>('slot_row_${slot.slotNumber}'),
+                      index: index,
+                      slot: slot,
+                      profile: _selectedProfile,
+                      isBusy: _isBusy,
+                      isSelected: index == _selectedSlotIndex,
+                      onSelect: () => _selectSlot(index),
+                      onAssignWav: () => _assignSingleWav(index),
+                      onRename: () => _showRenameDialog(index),
+                      onClear: () => _clearSlot(index),
+                    );
+                  },
+                ),
+              ),
+            ],
+          );
+
+          final waveformInspector = IrWaveformPreview(
+            slot: selectedSlot,
+            shapedPreview: _shapedWaveformPreview,
+            rawPreview: _rawWaveformPreview,
+            displayMode: _waveformDisplayMode,
+            onDisplayModeChanged: (mode) =>
+                setState(() => _waveformDisplayMode = mode),
+            isLoading: _isLoadingWaveform,
+            unavailableReason: _waveformUnavailableReason,
+            sourceSummary: _waveformSourceSummary,
+            toneShapingActive: !_dspOptions.toneShaping.isBypassed,
+            compact: !isWideDesktop,
+            isExpanded: _compactWaveformExpanded &&
+                viewportConstraints.maxHeight >= 460,
+            onToggleExpanded: !isWideDesktop
+                ? () => setState(
+                      () =>
+                          _compactWaveformExpanded = !_compactWaveformExpanded,
+                    )
+                : null,
+          );
+
+          final maxTopHeight = isCompactViewport
+              ? viewportConstraints.maxHeight * 0.56
+              : (viewportConstraints.maxHeight < 900
+                  ? viewportConstraints.maxHeight * 0.74
+                  : double.infinity);
+
           return Column(
             children: <Widget>[
-              if (isCompactViewport)
+              if (maxTopHeight.isFinite)
                 ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxHeight: viewportConstraints.maxHeight * 0.58,
-                  ),
+                  constraints: BoxConstraints(maxHeight: maxTopHeight),
                   child: SingleChildScrollView(child: topControls),
                 )
               else
@@ -1392,70 +1868,29 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
 
               if (_lastSyncResult != null) _buildPostSyncBanner(theme, scheme),
 
-              // Slot list header bar
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.fromLTRB(18, 10, 18, 4),
-                child: Wrap(
-                  spacing: 12,
-                  runSpacing: 4,
-                  alignment: WrapAlignment.spaceBetween,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: <Widget>[
-                    Wrap(
-                      spacing: 12,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: <Widget>[
-                        Text(
-                          'DIAL SLOTS (01–${_selectedProfile.slotCount.toString().padLeft(2, '0')})',
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                            letterSpacing: 0.8,
-                            fontWeight: FontWeight.w700,
+              if (isWideDesktop)
+                Expanded(
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Expanded(child: slotListSection),
+                      SizedBox(
+                        width: 320,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(0, 10, 16, 16),
+                          child: Align(
+                            alignment: Alignment.topCenter,
+                            child: waveformInspector,
                           ),
                         ),
-                        if (_foundIndexFiles.isNotEmpty)
-                          Text(
-                            'Index cache detected: ${_foundIndexFiles.join(', ')} (auto-cleared on sync)',
-                            style: theme.textTheme.bodySmall?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                      ],
-                    ),
-                    Text(
-                      'Drag handle to reorder · Click name to edit',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
                       ),
-                    ),
-                  ],
-                ),
-              ),
-
-              Expanded(
-                child: ReorderableListView.builder(
-                  key: const ValueKey<String>('slots_reorderable_list'),
-                  padding: const EdgeInsets.only(top: 4, bottom: 16),
-                  buildDefaultDragHandles: false,
-                  itemCount: _slots.length,
-                  onReorderItem: _onReorderItem,
-                  itemBuilder: (context, index) {
-                    final slot = _slots[index];
-                    return SlotTile(
-                      key: ValueKey<String>('slot_row_${slot.slotNumber}'),
-                      index: index,
-                      slot: slot,
-                      profile: _selectedProfile,
-                      isBusy: _isBusy,
-                      onAssignWav: () => _assignSingleWav(index),
-                      onRename: () => _showRenameDialog(index),
-                      onClear: () => _clearSlot(index),
-                    );
-                  },
-                ),
-              ),
+                    ],
+                  ),
+                )
+              else ...<Widget>[
+                Expanded(child: slotListSection),
+                waveformInspector,
+              ],
             ],
           );
         },
