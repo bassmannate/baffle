@@ -279,12 +279,7 @@ class WavDecoder {
       case _SampleEncoding.pcm16:
         return view.getInt16(offset, Endian.little) / 32768.0;
       case _SampleEncoding.pcm24:
-        int raw =
-            bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16);
-        if ((raw & 0x800000) != 0) {
-          raw -= 0x1000000;
-        }
-        return raw / 8388608.0;
+        return Pcm24Codec.decodeNormalizedAt(bytes, offset);
       case _SampleEncoding.ieeeFloat32:
         final value = view.getFloat32(offset, Endian.little);
         if (!value.isFinite) {
@@ -319,10 +314,8 @@ class WavEncoder {
   static const int _formatPcm = 1;
   static const int _channels = 1;
   static const int _bitsPerSample = 24;
-  static const int _bytesPerSample = 3;
+  static const int _bytesPerSample = Pcm24Codec.bytesPerSample;
   static const int _blockAlign = _channels * _bytesPerSample; // 3
-  static const int _minInt24 = -8388608;
-  static const int _maxInt24 = 8388607;
 
   /// Encodes normalized mono [samples] into a 24-bit signed little-endian mono
   /// RIFF/WAVE PCM byte buffer.
@@ -372,23 +365,7 @@ class WavEncoder {
 
     int offset = _headerSize;
     for (int i = 0; i < samples.length; i++) {
-      final sample = samples[i];
-      final int clamped;
-      if (sample.isNaN) {
-        clamped = 0;
-      } else if (sample >= 1.0) {
-        clamped = _maxInt24;
-      } else if (sample <= -1.0) {
-        clamped = _minInt24;
-      } else {
-        final scaled = (sample * 8388608.0).round();
-        clamped = scaled.clamp(_minInt24, _maxInt24);
-      }
-
-      final raw = clamped < 0 ? clamped + 0x1000000 : clamped;
-      out[offset] = raw & 0xFF;
-      out[offset + 1] = (raw >> 8) & 0xFF;
-      out[offset + 2] = (raw >> 16) & 0xFF;
+      Pcm24Codec.encodeNormalizedSampleAt(out, offset, samples[i]);
       offset += _bytesPerSample;
     }
 
@@ -398,6 +375,128 @@ class WavEncoder {
   void _writeAscii(Uint8List buffer, int offset, String value) {
     final encoded = ascii.encode(value);
     buffer.setRange(offset, offset + encoded.length, encoded);
+  }
+}
+
+/// Shared pure-Dart signed 24-bit little-endian PCM codec reused by both the
+/// WAV encoder/decoder and hardware preset IR codecs (e.g., M-Vave IR Box).
+abstract final class Pcm24Codec {
+  /// Number of bytes per signed 24-bit sample.
+  static const int bytesPerSample = 3;
+
+  /// Minimum signed 24-bit sample value (`-2^23`).
+  static const int minInt24 = -8388608;
+
+  /// Maximum signed 24-bit sample value (`2^23 - 1`).
+  static const int maxInt24 = 8388607;
+
+  /// Full-scale divisor (`2^23`).
+  static const double fullScale = 8388608.0;
+
+  /// Decodes one signed 24-bit little-endian sample at [offset].
+  static int decodeInt24At(Uint8List bytes, int offset) {
+    int raw =
+        bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16);
+    if ((raw & 0x800000) != 0) {
+      raw -= 0x1000000;
+    }
+    return raw;
+  }
+
+  /// Decodes one signed 24-bit little-endian sample at [offset] into a
+  /// normalized double in `[-1.0, 1.0)`.
+  static double decodeNormalizedAt(Uint8List bytes, int offset) {
+    return decodeInt24At(bytes, offset) / fullScale;
+  }
+
+  /// Quantizes a normalized floating-point sample in `[-1.0, 1.0]` to signed
+  /// 24-bit PCM range `[-8388608, 8388607]`.
+  static int quantizeNormalizedSample(double sample) {
+    if (sample.isNaN) {
+      return 0;
+    }
+    if (sample >= 1.0) {
+      return maxInt24;
+    }
+    if (sample <= -1.0) {
+      return minInt24;
+    }
+    final scaled = (sample * fullScale).round();
+    return scaled.clamp(minInt24, maxInt24);
+  }
+
+  /// Writes one signed 24-bit little-endian integer [value] at [offset].
+  static void encodeInt24At(Uint8List out, int offset, int value) {
+    if (value < minInt24 || value > maxInt24) {
+      throw RangeError.range(value, minInt24, maxInt24, 'value');
+    }
+    final raw = value < 0 ? value + 0x1000000 : value;
+    out[offset] = raw & 0xFF;
+    out[offset + 1] = (raw >> 8) & 0xFF;
+    out[offset + 2] = (raw >> 16) & 0xFF;
+  }
+
+  /// Quantizes and writes one normalized double [sample] at [offset].
+  static void encodeNormalizedSampleAt(
+    Uint8List out,
+    int offset,
+    double sample,
+  ) {
+    encodeInt24At(out, offset, quantizeNormalizedSample(sample));
+  }
+
+  /// Decodes a byte buffer (length must be a multiple of 3) into signed 24-bit
+  /// integer samples.
+  static Int32List decodeInt24(Uint8List bytes) {
+    if (bytes.length % bytesPerSample != 0) {
+      throw ArgumentError.value(
+        bytes.length,
+        'bytes.length',
+        '24-bit PCM byte length must be a multiple of $bytesPerSample.',
+      );
+    }
+    final sampleCount = bytes.length ~/ bytesPerSample;
+    final out = Int32List(sampleCount);
+    for (int i = 0; i < sampleCount; i++) {
+      out[i] = decodeInt24At(bytes, i * bytesPerSample);
+    }
+    return out;
+  }
+
+  /// Decodes a byte buffer (length must be a multiple of 3) into normalized
+  /// mono floating-point samples in `[-1.0, 1.0)`.
+  static Float64List decodeNormalized(Uint8List bytes) {
+    if (bytes.length % bytesPerSample != 0) {
+      throw ArgumentError.value(
+        bytes.length,
+        'bytes.length',
+        '24-bit PCM byte length must be a multiple of $bytesPerSample.',
+      );
+    }
+    final sampleCount = bytes.length ~/ bytesPerSample;
+    final out = Float64List(sampleCount);
+    for (int i = 0; i < sampleCount; i++) {
+      out[i] = decodeNormalizedAt(bytes, i * bytesPerSample);
+    }
+    return out;
+  }
+
+  /// Encodes signed 24-bit integer [samples] into little-endian 3-byte words.
+  static Uint8List encodeInt24(List<int> samples) {
+    final out = Uint8List(samples.length * bytesPerSample);
+    for (int i = 0; i < samples.length; i++) {
+      encodeInt24At(out, i * bytesPerSample, samples[i]);
+    }
+    return out;
+  }
+
+  /// Encodes normalized mono [samples] into signed 24-bit little-endian bytes.
+  static Uint8List encodeNormalized(List<double> samples) {
+    final out = Uint8List(samples.length * bytesPerSample);
+    for (int i = 0; i < samples.length; i++) {
+      encodeNormalizedSampleAt(out, i * bytesPerSample, samples[i]);
+    }
+    return out;
   }
 }
 

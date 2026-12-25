@@ -22,6 +22,7 @@ enum LogCategory {
   dsp('DSP'),
   sync('SYNC'),
   bank('BANK'),
+  midi('MIDI'),
   app('APP');
 
   const LogCategory(this.label);

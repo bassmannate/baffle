@@ -120,7 +120,7 @@ void main() {
     expect(
       find.descendant(
         of: dialog,
-        matching: find.text('Placeholder — pending hardware verification'),
+        matching: find.text('USB-MIDI bridge pending (5C-2)'),
       ),
       findsOneWidget,
     );

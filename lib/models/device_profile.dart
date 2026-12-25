@@ -1,3 +1,13 @@
+/// Primary hardware communication transport for a [DeviceProfile].
+enum DeviceTransport {
+  usbMassStorage('USB Mass Storage'),
+  usbMidi('USB-MIDI');
+
+  const DeviceTransport(this.label);
+
+  final String label;
+}
+
 /// Hardware target profile describing an Impulse Response loader pedal's
 /// audio format constraints, slot layout, filename conventions, and transport.
 class DeviceProfile {
@@ -13,10 +23,12 @@ class DeviceProfile {
     this.zeroPadSlotPrefix = true,
     this.slotPrefixSeparator = ' ',
     this.indexFilesToDelete = const <String>[],
+    this.transport = DeviceTransport.usbMassStorage,
     this.supportsUsbMassStorage = true,
     this.supportsBakedToneShaping = true,
     this.hardwareCompanionToneControls = false,
     this.isHardwareVerified = false,
+    this.uiStatusBadge = '',
     this.verificationNote = '',
     this.comingSoon = false,
     this.description = '',
@@ -55,8 +67,14 @@ class DeviceProfile {
   /// Root index/cache filenames deleted on sync to trigger pedal re-indexing.
   final List<String> indexFilesToDelete;
 
+  /// Primary transport protocol used by this hardware target.
+  final DeviceTransport transport;
+
   /// Whether this pedal exposes a USB mass-storage volume for IR syncing.
   final bool supportsUsbMassStorage;
+
+  /// Whether this pedal communicates via USB-MIDI SysEx.
+  bool get supportsUsbMidi => transport == DeviceTransport.usbMidi;
 
   /// Whether Baffle can pre-bake optional HPF/LPF/3-band EQ tone shaping into
   /// exported IR WAVs for this target.
@@ -70,6 +88,10 @@ class DeviceProfile {
   /// True only when slot count, filename conventions, index cache behavior,
   /// and transport have been confirmed against real hardware.
   final bool isHardwareVerified;
+
+  /// Compact status badge shown in the profile selector and About dialog when
+  /// a profile is not yet active for in-app transfers.
+  final String uiStatusBadge;
 
   /// Human-readable hardware verification status note for UI and diagnostics.
   final String verificationNote;
@@ -123,12 +145,13 @@ class DeviceProfile {
     description: '11 slots · 44.1 kHz / 24-bit Mono / 1024 smp · USB Drive',
   );
 
-  /// Unverified placeholder profile for M-Vave IR Box.
+  /// M-Vave IR Box profile with confirmed USB-MIDI protocol metadata (32 slots,
+  /// 44.1 kHz / 24-bit mono / 2,048 samples, 8,192-byte preset blocks).
   ///
-  /// Only the 2048-sample / 44.1 kHz target placeholder and companion
-  /// HPF/LPF/EQ concept are modeled here. Slot count, filename prefix, volume
-  /// label, index filename, and USB/BLE/MIDI transport remain unverified and
-  /// pending direct hardware confirmation.
+  /// The pure-Dart protocol engine, safety guard, preset codec, and 32-slot
+  /// local backup service are implemented in Milestone 5C-1, while native OS
+  /// USB-MIDI bridges and in-app transfer UI remain disabled (`comingSoon: true`)
+  /// until Milestone 5C-2.
   static const DeviceProfile mvaveIrBox = DeviceProfile(
     id: 'mvave_ir_box',
     name: 'M-Vave IR Box',
@@ -137,19 +160,22 @@ class DeviceProfile {
     bitDepth: 24,
     channels: 1,
     sampleLength: 2048,
-    slotCount: 32, // Placeholder only — pending hardware confirmation.
-    zeroPadSlotPrefix: true, // Placeholder only — pending hardware confirmation.
-    slotPrefixSeparator: ' ', // Placeholder only — pending hardware confirmation.
-    indexFilesToDelete: <String>[], // Pending hardware confirmation.
-    supportsUsbMassStorage: false, // Transport protocol pending confirmation.
+    slotCount: 32,
+    zeroPadSlotPrefix: true,
+    slotPrefixSeparator: ' ',
+    indexFilesToDelete: <String>[],
+    transport: DeviceTransport.usbMidi,
+    supportsUsbMassStorage: false,
     supportsBakedToneShaping: true,
     hardwareCompanionToneControls: true,
     isHardwareVerified: false,
+    uiStatusBadge: 'USB-MIDI bridge pending (5C-2)',
     verificationNote:
-        'Placeholder — pending hardware verification (slot count, naming, volume label, index file, and USB/BLE/MIDI protocol unconfirmed).',
+        'USB-MIDI protocol metadata confirmed (32 slots, 44.1 kHz / 24-bit mono / 2,048 samples); '
+        'in-app native USB-MIDI bridge and live read/write verification pending Milestone 5C-2.',
     comingSoon: true,
     description:
-        'Placeholder — pending hardware verification · 44.1 kHz / 24-bit Mono / 2048 smp target · companion HPF / LPF / EQ concept',
+        '32 slots (01–32) · 44.1 kHz / 24-bit Mono / 2,048 smp · USB-MIDI (in-app bridge pending 5C-2)',
   );
 
   /// All registered hardware profiles in UI display order.

@@ -83,18 +83,25 @@ Use this copy-friendly checklist to verify release artifacts across Linux, Windo
   - [x] `0x11` device query → decoded `IR-BOX_010` (27-byte body, checksum `0x5E`).
   - [x] `0x23` active slot read (type `4`, addr `0x20000000`, len `1`) → returned `0x1B` (wire index `27` = display slot `28`, checksum `0xBF`).
 
-### 5B. Upstream Protocol Reference (Unverified Live — Confirm in Milestone 5C)
+### 5B. Upstream Protocol Reference (Unverified Live — Confirm in Milestone 5C-2)
 
-Referenced from MIT-licensed [mvave-irbox-tools](https://github.com/marco-jardim/mvave-irbox-tools); all read/write flows below require live hardware verification during Milestone 5C:
+Referenced from MIT-licensed [mvave-irbox-tools](https://github.com/marco-jardim/mvave-irbox-tools) (pure-Dart codec, safety guard, client, and backup service implemented and unit-tested in **Milestone 5C-1**; all read/write flows below require live hardware verification once native OS USB-MIDI bridges land in **Milestone 5C-2**):
 
-- **Preset & IR Layout**:
-  - 32 slots (display `01`–`32`, wire `0`–`31`), 8,192-byte preset blocks: `cab_on`, `eq_on`, volume `0`–`127` at `0x2B`, 2,048-sample (~46.4 ms) 44.1 kHz signed 24-bit LE mono IR at offset `44`, and 40-byte 9-band EQ at offset `0x1C00` (`7168`).
-  - Untouched bytes must be preserved (`0xFF` padding at `6188`–`7167` and `7208`–`8191`, and occasional `cab_on = 0xFF` on factory slots).
+- **Preset & IR Layout (`8,192` bytes/slot)**:
+  - 32 slots (display `01`–`32`, wire `0`–`31`), 8,192-byte preset blocks:
+    - `0x0000` (`0`, 17 B): NUL-terminated ASCII preset name (max 16 printable chars; post-NUL leftovers may exist).
+    - `0x0011` (`17`, 1 B): `cab_on` (`0`/`1`; occasional `0xFF` observed on factory slots 7, 25, 30).
+    - `0x0012` (`18`, 1 B): `eq_on` (`0`/`1`; takes effect with `Refresh(1)`, not `Refresh(2)`).
+    - `0x0013` (`19`, 5 B): `"patch"` header magic.
+    - `0x0018` (`24`, 20 B CAB header + 6,144 B IR = `6,164` B total `24..6187`): `"CAB\0"` (`24..27`), `cab_name[14]` (`28..41`), `cab_type = 0x02` (`42`), `volume` `0`–`127` at `0x002B` (`43`), and 2,048-sample (~46.4 ms) 44.1 kHz signed 24-bit LE mono IR at `0x002C` (`44..6187`). **Note:** uploading the `6,164`-byte IR block at `0x0018` covers offset `0x002B`, so callers must preserve/re-send the current volume byte inside the CAB header.
+    - `0x1C00` (`7168`, 40 B): 9-band EQ block (`7168..7207`), including reserved byte at `0x1C15` (`7189`, observed `0xFF`).
+  - Untouched bytes must be preserved (`0xFF` padding at `6188`–`7167` and `7208`–`8191`, `eq_reserved` at `7189`, post-NUL name leftovers, and occasional `cab_on = 0xFF` on factory slots).
 - **Name Table & Transfer Limits**:
-  - Name table (`type 5`, `0x80000000`, 544 bytes): must be read in a single 544-byte request (device ignores offsets).
-  - Normal reads up to `1,000` bytes; writes in `173`-byte chunks.
+  - Name table (`type 5`, `0x80000000`, `544` bytes = `32 × 17`-byte NUL-terminated ASCII entries, max 16 chars + NUL): must be read in a single 544-byte request (device ignores offsets).
+  - Normal reads up to `1,000` bytes (never cross preset offset `8,192`); writes in `173`-byte chunks waiting for ACK `0x00` per chunk.
+  - Unsupported region types return error ACK status `1` (`00 59 00 01 00 00 01 FE`) rather than a `0x23` frame; unmapped type 4/5 reads return a stale buffer with a valid checksum.
 - **Edit Lifecycle**:
-  - Write to RAM working copy (`0x0000`–`0x1FFF`) → Refresh (`0xA0000000`, mode `1` IR / `2` EQ / `3` volume) → Save (`0xF0000000 + slot`).
+  - Write to RAM working copy (`0x0000`–`0x1FFF`) → Refresh (`0xA0000000`, mode `1` IR/`cab_on`/`eq_on`, `2` EQ bands, `3` volume) → write 24-byte header (`0x0000`) → Save (`type 5`, `0xF0000000 + slot`, data `[0x00]`; target slot must be active — saving to a non-active slot is untested).
   - Select active slot: `type 4`, `0xE0000000 + i`, data `[i]`.
   - Raw preset flash is readable at `type 5` / `0x70000000`–`0x7003FFFF` via `0x23` (**never** write to `0x7xxxxxxx`).
 - **Physical Controls**:

@@ -2016,7 +2016,9 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                                   borderRadius: BorderRadius.circular(4),
                                 ),
                                 child: Text(
-                                  'Placeholder — pending hardware verification',
+                                  profile.uiStatusBadge.isNotEmpty
+                                      ? profile.uiStatusBadge
+                                      : 'Coming soon',
                                   style: theme.textTheme.labelSmall?.copyWith(
                                     color: scheme.onSurfaceVariant,
                                     fontSize: 10,

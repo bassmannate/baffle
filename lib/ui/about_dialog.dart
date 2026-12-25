@@ -307,12 +307,11 @@ class _AboutDiagnosticsDialogState extends State<AboutDiagnosticsDialog> {
                             const SizedBox(height: 6),
                             _HardwareSpecRow(
                               name: DeviceProfile.mvaveIrBox.name,
-                              badge:
-                                  'Placeholder — pending hardware verification',
+                              badge: DeviceProfile.mvaveIrBox.uiStatusBadge,
                               badgeColor: const Color(0xFFFBBF24),
                               details:
-                                  '44.1 kHz / 24-bit Mono WAV, 2,048 samples target placeholder; '
-                                  'companion HPF/LPF/EQ concept. Slot count, naming, index cache, and protocol unconfirmed.',
+                                  '32 slots (01–32), 44.1 kHz / 24-bit Mono, '
+                                  '2,048 samples over USB-MIDI SysEx; native OS MIDI bridge pending Milestone 5C-2.',
                             ),
                           ],
                         ),

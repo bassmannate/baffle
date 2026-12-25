@@ -80,11 +80,14 @@ void main() {
       expect(mvave.channels, 1);
       expect(mvave.sampleLength, 2048);
       expect(mvave.slotCount, 32);
+      expect(mvave.transport, DeviceTransport.usbMidi);
+      expect(mvave.supportsUsbMidi, isTrue);
       expect(mvave.supportsUsbMassStorage, isFalse);
       expect(mvave.supportsBakedToneShaping, isTrue);
       expect(mvave.hardwareCompanionToneControls, isTrue);
       expect(mvave.isHardwareVerified, isFalse);
-      expect(mvave.verificationNote, contains('pending hardware verification'));
+      expect(mvave.uiStatusBadge, 'USB-MIDI bridge pending (5C-2)');
+      expect(mvave.verificationNote, contains('pending Milestone 5C-2'));
       expect(mvave.comingSoon, isTrue);
     });
   });

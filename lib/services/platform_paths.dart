@@ -94,6 +94,104 @@ abstract final class PlatformPaths {
     );
   }
 
+  /// Resolves the local-only directory where M-Vave IR Box 32-slot backups are
+  /// stored:
+  /// - **Linux**: `$XDG_DATA_HOME/baffle/mvave_backups` (fallback
+  ///   `$HOME/.local/share/baffle/mvave_backups`)
+  /// - **Windows**: `%APPDATA%\baffle\mvave_backups`
+  /// - **Android**: `<appFilesDir>/mvave_backups` via platform channel with
+  ///   `Directory.systemTemp` fallback in tests.
+  static Future<Directory> resolveMvaveBackupsDirectory({
+    Directory? baseDirectoryOverride,
+  }) async {
+    if (baseDirectoryOverride != null) {
+      return baseDirectoryOverride;
+    }
+
+    if (Platform.isLinux) {
+      final xdgDataHome = Platform.environment['XDG_DATA_HOME']?.trim();
+      if (xdgDataHome != null && xdgDataHome.isNotEmpty) {
+        return Directory(
+          joinPath(joinPath(xdgDataHome, 'baffle'), 'mvave_backups'),
+        );
+      }
+      final home = Platform.environment['HOME']?.trim();
+      if (home != null && home.isNotEmpty) {
+        return Directory(
+          joinPath(
+            joinPath(joinPath(joinPath(home, '.local'), 'share'), 'baffle'),
+            'mvave_backups',
+          ),
+        );
+      }
+      return Directory(
+        joinPath(
+          joinPath(Directory.systemTemp.path, 'baffle'),
+          'mvave_backups',
+        ),
+      );
+    }
+
+    if (Platform.isWindows) {
+      final appData = Platform.environment['APPDATA']?.trim();
+      if (appData != null && appData.isNotEmpty) {
+        return Directory(
+          joinPath(joinPath(appData, 'baffle'), 'mvave_backups'),
+        );
+      }
+      final userProfile = Platform.environment['USERPROFILE']?.trim();
+      if (userProfile != null && userProfile.isNotEmpty) {
+        return Directory(
+          joinPath(
+            joinPath(
+              joinPath(joinPath(userProfile, 'AppData'), 'Roaming'),
+              'baffle',
+            ),
+            'mvave_backups',
+          ),
+        );
+      }
+      return Directory(
+        joinPath(
+          joinPath(Directory.systemTemp.path, 'baffle'),
+          'mvave_backups',
+        ),
+      );
+    }
+
+    if (Platform.isAndroid) {
+      final appFilesDir = await _invokeAndroidPathMethod('getAppFilesDir');
+      if (appFilesDir != null && appFilesDir.isNotEmpty) {
+        return Directory(joinPath(appFilesDir, 'mvave_backups'));
+      }
+      return Directory(
+        joinPath(
+          joinPath(Directory.systemTemp.path, 'baffle'),
+          'mvave_backups',
+        ),
+      );
+    }
+
+    if (Platform.isMacOS) {
+      final home = Platform.environment['HOME']?.trim();
+      if (home != null && home.isNotEmpty) {
+        return Directory(
+          joinPath(
+            joinPath(
+              joinPath(joinPath(home, 'Library'), 'Application Support'),
+              'baffle',
+            ),
+            'mvave_backups',
+          ),
+        );
+      }
+    }
+
+    return Directory(
+      joinPath(joinPath(Directory.systemTemp.path, 'baffle'), 'mvave_backups'),
+    );
+  }
+
   /// Resolves a user-accessible directory for exporting `.log` diagnostic files:
   /// - **Linux/macOS**: `$HOME/Downloads` (if present) or `$HOME`
   /// - **Windows**: `%USERPROFILE%\Downloads` (if present) or `%APPDATA%\baffle\logs`
