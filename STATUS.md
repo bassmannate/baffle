@@ -66,6 +66,26 @@
 - [x] Bump version to `0.4.1+3` in `pubspec.yaml` and `lib/core/app_info.dart` while keeping zero third-party runtime dependencies.
 - [x] Update `README.md`, `docs/SMOKE_TEST.md`, and `STATUS.md` with Linux AppImage run instructions and smoke-test checklist coverage.
 
-## Future Hardware *(Planned)*
-- [ ] **Future Hardware**: Confirm M-Vave IR Box hardware specs (slot count, filename rules, volume label, index cache, and USB/BLE/MIDI protocol) against physical hardware before enabling M-Vave sync & companion device-control transport.
+## Milestone 5A: M-Vave IR Box Hardware Discovery & Docs Hygiene *(Complete)*
+- [x] **M-Vave IR Box Hardware Discovery (2026-12-25, Linux Mint)**:
+  - Confirmed USB identity: VID:PID `4353:4b4d`, Jieli Technology `"SINCO"`, `bcdDevice 1.00` *(device serial number omitted from repo)*.
+  - Confirmed USB interfaces: USB Audio (44.1 kHz stereo playback/capture, loopback bypassing IR) + USB-MIDI 1.0 (EP 4 IN/OUT, 64-byte bulk); **no** USB mass storage, serial port, or new `hidraw` device.
+  - Confirmed Linux ALSA MIDI port (`hw:1,0,0` / `SINCO MIDI 1`, client `20:0`) and strictly request/response 8→7-bit LSB-first SysEx framing (`F0 00 32 ... F7` wrapping `00 59 <cmd> <len:u24 LE> <body> <cs>`).
+  - Verified live commands: `0x11` query (`IR-BOX_010`) and `0x23` active slot read (`type 4`, `0x20000000` → `0x1B`, display slot 28).
+  - **Transport & Safety Decision**: Commit to **USB-MIDI only** for Milestone 5C (Linux ALSA RawMIDI, Windows WinMM, Android `MidiManager`; BLE deferred). Enforce hard safety refusals (`0x21` ERASE, `0x7xxxxxxx` writes, OTA SysEx, BLE OTA UUIDs) and mandatory local gitignored 32-slot auto-backup (`slot_00.bin`–`slot_31.bin` + `manifest.json`) before persistent writes.
+- [x] Documented verified findings, MIT-licensed `mvave-irbox-tools` upstream reference (to confirm live in 5C), and pending M-Vave smoke tests in `docs/SMOKE_TEST.md`.
+- [x] Added prominent `/releases` download link (with `v0.*` prerelease note and artifact list) and updated M-Vave status in `README.md`.
+- [x] Added minimal `.gitignore` rules for local hardware preset backups (`mvave_backup/`, `backups/`, `slot_*.bin` outside `test/`).
+
+## Pending Hardware & Platform Smoke Tests
+- [ ] **Windows `.zip`**: Extract/launch, PowerShell `-STA` pickers, Win32 `WM_DROPFILES` drag-and-drop (non-elevated), and sync preview/backup verification on Windows hardware.
+- [ ] **Android SAF**: APK sideload, USB-OTG SAF drive grant/sync (`FILELIST` removal + `_baffle_backup/`), system WAV picker, narrow-screen layout, Rig Banks, and Tone Shaping export on Android hardware.
+- [ ] **Sonicake SonicIR Power-Cycle**: Full 11-slot write (`3,116`-byte WAVs), `_baffle_backup/` archiving, `FILELIST` removal, safe eject, and power-cycle audio playback check across all 11 dial positions.
+
+## Milestone 5 Remaining Phases *(Planned)*
+- [ ] **Milestone 5B — Waveform & Biquad Curve Preview**: Visual IR waveform preview and live RBJ biquad HPF/LPF/3-band EQ frequency-response curve in the desktop/mobile UI.
+- [ ] **Milestone 5C — M-Vave IR Box USB-MIDI MVP**: Native USB-MIDI SysEx transport (Linux ALSA RawMIDI, Windows WinMM, Android `MidiManager`), selectable MIDI port with `SINCO` / `USB-Midi` hint matching, live verification of 32-slot read/write/refresh/save/select + 544-byte name table, hard safety refusals, and mandatory local 32-slot auto-backup.
+- [ ] **Milestone 5D — `v0.5.0` Release Hardening**: End-to-end cross-platform verification, CI/release packaging validation, and `v0.5.0` beta release prep.
+
+## Future Packaging *(Planned)*
 - [ ] **Future Packaging**: Optional Linux `.deb` packaging polish and dedicated Android release keystore signing via GitHub Actions secrets for post-beta releases.

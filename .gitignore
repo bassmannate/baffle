@@ -46,3 +46,9 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Local hardware preset backups (e.g., M-Vave IR Box 32-slot dumps)
+mvave_backup/
+backups/
+slot_*.bin
+!test/**/slot_*.bin

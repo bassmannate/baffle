@@ -65,27 +65,54 @@ Use this copy-friendly checklist to verify release artifacts across Linux, Windo
 
 ## 5. M-Vave IR Box Hardware Discovery Worksheet
 
-> **Status**: M-Vave IR Box is currently an **unverified placeholder** in Baffle. Fill out this worksheet once physical hardware is available before enabling M-Vave sync or companion control.
+> **Status**: Hardware discovery completed on **2026-12-25** on Linux Mint (`USB-MIDI` transport confirmed; no USB mass storage). Full app integration is planned for **Milestone 5C** (USB-MIDI only; BLE deferred).
 
-- **Hardware / Firmware Revision**: `___________________________`
-- **Connection Mode & OS Detection**:
-  - [ ] Mounts as USB Mass Storage? (Yes / No): `_____`
-  - [ ] Volume Label / Filesystem (e.g., FAT32 / exFAT): `___________________________`
-  - [ ] Other USB / BLE / MIDI interfaces exposed (VID:PID, MIDI ports, BLE GATT services): `___________________________`
-- **Factory Storage Layout**:
-  - [ ] Total IR slot count (e.g., 32 / other): `_____`
-  - [ ] Exact filename / prefix convention (include spaces, zero-padding, case): `___________________________`
-  - [ ] Index, preset, or config files present on drive (names & contents): `___________________________`
-- **Factory WAV Format**:
-  - [ ] Sample rate (Hz): `________`
-  - [ ] Bit depth & format (e.g., 24-bit PCM / 32-bit float): `________`
-  - [ ] Channels (mono / stereo): `________`
-  - [ ] Sample length & exact file byte size: `________ samples / ________ bytes`
-- **Companion Tone Controls (HPF / LPF / EQ)**:
-  - [ ] Are HPF / LPF / EQ parameters stored in pedal config files, controlled via USB/BLE/MIDI sysex, or baked into IR WAVs? `___________________________`
-  - [ ] Exact parameter ranges / step sizes observed in vendor software: `___________________________`
-- **Additional Notes / Captures**:
-  - `____________________________________________________________________`
+### 5A. Verified Live on Hardware (Linux Mint, 2026-12-25)
+
+- **USB Identity**:
+  - [x] VID:PID `4353:4b4d`, Jieli Technology `"SINCO"`, `bcdDevice 1.00` *(device serial number intentionally omitted from public repo)*.
+- **USB Interfaces & OS Detection**:
+  - [x] Mounts as USB Mass Storage? **No** (no USB mass storage, no serial port, no new `hidraw` device).
+  - [x] Exposed USB interfaces: **USB Audio** (44.1 kHz stereo playback/capture; playback loops straight back to capture, bypassing IR) + **USB-MIDI 1.0** (EP 4 IN/OUT, 64-byte bulk).
+  - [x] MIDI port names: Linux ALSA `hw:1,0,0` / `SINCO MIDI 1` (client `20:0`). *(Windows WinMM typically reports `USB-Midi` — still to confirm on Windows hardware; planned UI will offer a selectable MIDI port with `SINCO` / `USB-Midi` hint matching.)*
+- **Protocol Framing (USB-MIDI SysEx)**:
+  - [x] Strictly request/response; emits no unsolicited MIDI; ignores Program Change and Universal Device Inquiry (`F0 7E ...`).
+  - [x] Inner frame: `00 59 <cmd> <len:u24 LE> <body> <cs>`, where `cs = (~sum(body)) & 0xFF` (empty body → `0xFF`).
+  - [x] USB-MIDI SysEx wrapping: 8→7 bit LSB-first packing with trailing flush byte inside `F0 ... F7` (no manufacturer ID; frames begin `F0 00 32`).
+- **Live Verified Commands**:
+  - [x] `0x11` device query → decoded `IR-BOX_010` (27-byte body, checksum `0x5E`).
+  - [x] `0x23` active slot read (type `4`, addr `0x20000000`, len `1`) → returned `0x1B` (wire index `27` = display slot `28`, checksum `0xBF`).
+
+### 5B. Upstream Protocol Reference (Unverified Live — Confirm in Milestone 5C)
+
+Referenced from MIT-licensed [mvave-irbox-tools](https://github.com/marco-jardim/mvave-irbox-tools); all read/write flows below require live hardware verification during Milestone 5C:
+
+- **Preset & IR Layout**:
+  - 32 slots (display `01`–`32`, wire `0`–`31`), 8,192-byte preset blocks: `cab_on`, `eq_on`, volume `0`–`127` at `0x2B`, 2,048-sample (~46.4 ms) 44.1 kHz signed 24-bit LE mono IR at offset `44`, and 40-byte 9-band EQ at offset `0x1C00` (`7168`).
+  - Untouched bytes must be preserved (`0xFF` padding at `6188`–`7167` and `7208`–`8191`, and occasional `cab_on = 0xFF` on factory slots).
+- **Name Table & Transfer Limits**:
+  - Name table (`type 5`, `0x80000000`, 544 bytes): must be read in a single 544-byte request (device ignores offsets).
+  - Normal reads up to `1,000` bytes; writes in `173`-byte chunks.
+- **Edit Lifecycle**:
+  - Write to RAM working copy (`0x0000`–`0x1FFF`) → Refresh (`0xA0000000`, mode `1` IR / `2` EQ / `3` volume) → Save (`0xF0000000 + slot`).
+  - Select active slot: `type 4`, `0xE0000000 + i`, data `[i]`.
+  - Raw preset flash is readable at `type 5` / `0x70000000`–`0x7003FFFF` via `0x23` (**never** write to `0x7xxxxxxx`).
+- **Physical Controls**:
+  - Physical knobs (`LOW CUT`, `HI CUT`, `VOL`) and bypass state are unreadable over MIDI.
+
+### 5C. Transport & Safety Decisions (Milestone 5C)
+
+- **Transport Scope**: USB-MIDI only for Milestone 5C (Linux ALSA RawMIDI, Windows WinMM, Android `MidiManager`). BLE is deferred (unreliable on Linux; may revisit on Android later).
+- **Hard Safety Refusals**: Never issue command `0x21` (ERASE), writes to `0x7xxxxxxx`, OTA SysEx (`F0 22 24 35 7F F7`), or BLE OTA UUIDs (`ae00`–`ae02`).
+- **Mandatory Auto-Backup**: Automatically back up all 32 slots (`slot_00.bin`–`slot_31.bin` + `manifest.json`) locally before any persistent write. Backups stay local and gitignored (factory IRs belong to M-Vave).
+
+### 5D. Pending M-Vave IR Box Smoke Tests (Milestone 5C)
+
+- [ ] **Windows WinMM Port Name**: Confirm Windows MIDI port name (`USB-Midi` vs `SINCO`) and port selection hint matching on Windows hardware.
+- [ ] **Android `MidiManager` USB-OTG**: Confirm USB-MIDI enumeration and SysEx framing over USB-OTG on Android.
+- [ ] **Live Read Verification**: Confirm full 544-byte name table read (`type 5`, `0x80000000`) and full 32-slot backup dump (`type 5`, `0x70000000`–`0x7003FFFF`) on physical hardware.
+- [ ] **Live Write / Refresh / Save / Select Verification**: Confirm RAM working-copy write (173-byte chunks), Refresh (`0xA0000000`), Save (`0xF0000000 + slot`), and Select (`0xE0000000 + i`) preserve untouched padding/flags and play back cleanly after power-cycle.
+- [ ] **Safety Guard Verification**: Verify hard refusals block `0x21`, `0x7xxxxxxx` writes, and OTA SysEx, and that mandatory 32-slot auto-backup completes before any persistent write.
 
 ---
 

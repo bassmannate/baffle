@@ -2,10 +2,22 @@
 
 Baffle is a cross-platform Flutter desktop and mobile application for converting, normalizing, and syncing guitar and bass cabinet Impulse Response (IR) WAV files to hardware IR loader pedals.
 
+## Download
+
+Download prebuilt releases from the [GitHub Releases page](https://github.com/bassmannate/baffle/releases).
+
+> **Note:** `v0.*` beta builds are published as **prereleases**, so they do not appear under `/releases/latest` — use the full [Releases list](https://github.com/bassmannate/baffle/releases) instead.
+
+Available artifacts per release:
+- **Linux (x64)**: `Baffle-<version>-x86_64.AppImage` and `baffle-linux-x64-<version>.tar.gz`
+- **Windows (x64)**: `baffle-windows-x64-<version>.zip`
+- **Android**: `baffle-android-<version>.apk`
+- **Checksums**: `SHA256SUMS.txt`
+
 ## Supported Hardware Targets
 
 - **Sonicake SonicIR** *(Hardware-verified · v0.4.1 beta active target)*: USB mass storage, 11 dial slots (`01 `–`11 `), 44.1 kHz / 24-bit / mono uncompressed PCM WAV, 1024 samples (`3,116` bytes), automatic `FILELIST` re-index cleanup, optional pre-baked HPF/LPF/3-band EQ tone shaping.
-- **M-Vave IR Box** *(Placeholder — pending hardware verification)*: 44.1 kHz / 24-bit / mono / 2048-sample target placeholder and companion HPF/LPF/EQ concept modeled. Slot count, filename prefix, volume label, index cache filename, and USB/BLE/MIDI transport protocol remain unverified and pending direct hardware confirmation.
+- **M-Vave IR Box** *(Hardware discovery complete · integration planned for Milestone 5C)*: USB-MIDI 1.0 SysEx protocol identified (`4353:4b4d` `"SINCO"`, no USB mass storage; 32 slots, 44.1 kHz / 24-bit / mono / 2,048-sample IRs). Full app integration over USB-MIDI (BLE deferred) is planned for Milestone 5C; see [docs/SMOKE_TEST.md](docs/SMOKE_TEST.md) for verified hardware findings and safety rules.
 
 ## Zero-Dependency Architecture
 
@@ -112,4 +124,4 @@ flutter test
 
 ## Current Status
 
-**Milestone 4E Complete (`v0.4.1+3` Linux AppImage Packaging)**: Pure-Dart DSP engine (`lib/dsp/` including `Float64` Transposed Direct Form II RBJ biquad HPF/LPF/3-band EQ in `lib/dsp/biquad_filter.dart`), cross-platform USB mass-storage & Android SAF USB-OTG scanner/sync (`lib/services/usb_drive_service.dart`, `lib/services/saf_bridge.dart`, `android/app/src/main/kotlin/io/github/bassmannate/baffle/SafUsbBridge.kt`), zero-dependency desktop native file/folder picker (`lib/services/desktop_picker_service.dart`), zero-dependency native desktop drag-and-drop (`lib/services/file_drop_service.dart`, Linux GTK3 `linux/runner/my_application.cc`, Windows Win32 `WM_DROPFILES` in `windows/runner/flutter_window.*`), SonicIR 11-slot studio UI with collapsible **Tone Shaping (HPF / LPF / EQ)** controls, Pre-Sync Preview & Backup Confirmation dialog (`lib/ui/sync_preview_dialog.dart`), bounded ring-buffer `DiagnosticLogger`, About & Tester Diagnostics dialog (`lib/ui/about_dialog.dart`), portable local **Rig Banks** preset storage (`lib/services/rig_bank_service.dart`, `lib/ui/rig_bank_dialog.dart`), GitHub Actions CI & tagged release packaging workflow (`.github/workflows/ci.yml` with Linux x86_64 `.AppImage` via `scripts/package_appimage.sh` alongside `.tar.gz`, Windows `.zip`, and Android `.apk`), and the cross-platform beta smoke-test checklist ([docs/SMOKE_TEST.md](docs/SMOKE_TEST.md)) are in place with zero external runtime dependencies. See [STATUS.md](STATUS.md) for the full roadmap.
+**Milestone 5A Complete (Docs & Hardware Discovery on `v0.4.1+3`)**: Pure-Dart DSP engine (`lib/dsp/` including `Float64` Transposed Direct Form II RBJ biquad HPF/LPF/3-band EQ in `lib/dsp/biquad_filter.dart`), cross-platform USB mass-storage & Android SAF USB-OTG scanner/sync (`lib/services/usb_drive_service.dart`, `lib/services/saf_bridge.dart`, `android/app/src/main/kotlin/io/github/bassmannate/baffle/SafUsbBridge.kt`), zero-dependency desktop native file/folder picker (`lib/services/desktop_picker_service.dart`), zero-dependency native desktop drag-and-drop (`lib/services/file_drop_service.dart`, Linux GTK3 `linux/runner/my_application.cc`, Windows Win32 `WM_DROPFILES` in `windows/runner/flutter_window.*`), SonicIR 11-slot studio UI with collapsible **Tone Shaping (HPF / LPF / EQ)** controls, Pre-Sync Preview & Backup Confirmation dialog (`lib/ui/sync_preview_dialog.dart`), bounded ring-buffer `DiagnosticLogger`, About & Tester Diagnostics dialog (`lib/ui/about_dialog.dart`), portable local **Rig Banks** preset storage (`lib/services/rig_bank_service.dart`, `lib/ui/rig_bank_dialog.dart`), GitHub Actions CI & tagged release packaging workflow (`.github/workflows/ci.yml` with Linux x86_64 `.AppImage` via `scripts/package_appimage.sh` alongside `.tar.gz`, Windows `.zip`, and Android `.apk`), and the cross-platform beta smoke-test checklist + completed M-Vave IR Box USB-MIDI hardware discovery worksheet ([docs/SMOKE_TEST.md](docs/SMOKE_TEST.md)) are in place with zero external runtime dependencies. See [STATUS.md](STATUS.md) for the full roadmap.
