@@ -50,6 +50,8 @@ mkdir -p \
   "${OUT_DIR}"
 
 # Copy Flutter Linux release bundle contents (baffle, data/, lib/) into AppDir/usr/bin/.
+# Note: libasound.so.2 is intentionally NOT bundled so the AppImage resolves
+# against the host system's ALSA/PipeWire audio stack (standard AppImage practice).
 cp -a "${BUNDLE_DIR}/." "${APPDIR}/usr/bin/"
 
 # Write AppRun without modifying PATH so host zenity/kdialog remain discoverable.
@@ -131,6 +133,11 @@ done
 
 if [[ ! -x "${VERIFY_DIR}/squashfs-root/AppRun" || ! -x "${VERIFY_DIR}/squashfs-root/usr/bin/baffle" ]]; then
   echo "Error: Sanity check failed — AppRun or usr/bin/baffle is not executable" >&2
+  exit 1
+fi
+
+if find "${VERIFY_DIR}/squashfs-root/usr/bin/lib" -maxdepth 1 -name 'libasound.so*' 2>/dev/null | grep -q .; then
+  echo "Error: Sanity check failed — libasound.so must stay excluded so host ALSA/PipeWire is used." >&2
   exit 1
 fi
 

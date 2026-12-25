@@ -320,6 +320,48 @@ class MvaveBackupService {
     );
   }
 
+  /// Scans the backup base directory newest-first and returns the most recent
+  /// verified 32-slot [MvaveBackupReceipt] matching [deviceName] (when given),
+  /// or `null` if no valid backup exists on disk.
+  Future<MvaveBackupReceipt?> findLatestVerifiedBackup({
+    String? deviceName,
+    bool validatePresetMagic = true,
+  }) async {
+    final root = await resolveBaseDirectory();
+    if (!await root.exists()) {
+      return null;
+    }
+    final dirs = <Directory>[];
+    await for (final entity in root.list(followLinks: false)) {
+      if (entity is Directory) {
+        dirs.add(entity);
+      }
+    }
+    dirs.sort((a, b) {
+      final nameA = a.path.split(RegExp(r'[\\/]')).last;
+      final nameB = b.path.split(RegExp(r'[\\/]')).last;
+      return nameB.compareTo(nameA);
+    });
+
+    final expectedName = deviceName?.trim();
+    for (final dir in dirs) {
+      final result = await verifyBackup(
+        dir,
+        validatePresetMagic: validatePresetMagic,
+      );
+      if (!result.isValid || result.receipt == null) {
+        continue;
+      }
+      if (expectedName != null &&
+          expectedName.isNotEmpty &&
+          result.receipt!.deviceName != expectedName) {
+        continue;
+      }
+      return result.receipt;
+    }
+    return null;
+  }
+
   /// Writes all 32 preset blocks (`slot_00.bin`..`slot_31.bin`) and
   /// `manifest.json`, verifies the written files on disk, and returns a
   /// [MvaveBackupReceipt].

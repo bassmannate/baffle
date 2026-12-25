@@ -14,10 +14,12 @@ import '../models/ir_slot.dart';
 import '../services/desktop_picker_service.dart';
 import '../services/diagnostic_logger.dart';
 import '../services/file_drop_service.dart';
+import '../services/mvave_backup_service.dart';
 import '../services/rig_bank_service.dart';
 import '../services/saf_bridge.dart';
 import '../services/usb_drive_service.dart';
 import 'about_dialog.dart';
+import 'mvave_manager_view.dart';
 import 'rig_bank_dialog.dart';
 import 'sync_preview_dialog.dart';
 import 'widgets/dsp_control_bar.dart';
@@ -40,6 +42,10 @@ class SlotManagerScreen extends StatefulWidget {
     this.logExportDirectoryOverride,
     this.enableDrivePolling = true,
     this.isAndroidOverride,
+    this.mvaveTransportFactory,
+    this.mvaveClientFactory,
+    this.mvaveBackupService,
+    this.mvaveBackupBaseDirectoryOverride,
   });
 
   final UsbDriveService? driveService;
@@ -50,6 +56,10 @@ class SlotManagerScreen extends StatefulWidget {
   final Directory? logExportDirectoryOverride;
   final bool enableDrivePolling;
   final bool? isAndroidOverride;
+  final MvaveTransportFactory? mvaveTransportFactory;
+  final MvaveClientFactory? mvaveClientFactory;
+  final MvaveBackupService? mvaveBackupService;
+  final Directory? mvaveBackupBaseDirectoryOverride;
 
   @override
   State<SlotManagerScreen> createState() => _SlotManagerScreenState();
@@ -508,7 +518,10 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   }
 
   Future<void> _refreshDrives({bool isBackgroundPoll = false}) async {
-    if (_isDetectingDrives || _isPollingDrives || _isBusy) {
+    if (_isDetectingDrives ||
+        _isPollingDrives ||
+        _isBusy ||
+        (isBackgroundPoll && _selectedProfile.supportsUsbMidi)) {
       return;
     }
 
@@ -871,7 +884,10 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   }
 
   Future<void> _handleDroppedPaths(List<String> droppedPaths) async {
-    if (!mounted || !_isDesktop || droppedPaths.isEmpty) {
+    if (!mounted ||
+        !_isDesktop ||
+        droppedPaths.isEmpty ||
+        _selectedProfile.supportsUsbMidi) {
       return;
     }
 
@@ -1672,7 +1688,23 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
 
     return Scaffold(
       backgroundColor: const Color(0xFF0F1117),
-      body: LayoutBuilder(
+      body: _selectedProfile.supportsUsbMidi
+          ? Column(
+              children: <Widget>[
+                _buildTopHeader(theme, scheme, showSonicIrControls: false),
+                Expanded(
+                  child: MvaveManagerView(
+                    transportFactory: widget.mvaveTransportFactory,
+                    clientFactory: widget.mvaveClientFactory,
+                    backupService: widget.mvaveBackupService,
+                    backupBaseDirectoryOverride:
+                        widget.mvaveBackupBaseDirectoryOverride,
+                    logger: _logger,
+                  ),
+                ),
+              ],
+            )
+          : LayoutBuilder(
         builder: (context, viewportConstraints) {
           final isCompactViewport = viewportConstraints.maxWidth < 720;
           final isWideDesktop = viewportConstraints.maxWidth >= 960;
@@ -1898,7 +1930,11 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     );
   }
 
-  Widget _buildTopHeader(ThemeData theme, ColorScheme scheme) {
+  Widget _buildTopHeader(
+    ThemeData theme,
+    ColorScheme scheme, {
+    bool showSonicIrControls = true,
+  }) {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -2045,7 +2081,22 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
             ],
           ),
 
-          // USB Drive Selector + Manual Path + Browse + Scan + Sync
+          // USB Drive Selector + Manual Path + Browse + Scan + Sync (SonicIR)
+          // or concise About button (M-Vave USB-MIDI mode).
+          if (!showSonicIrControls)
+            IconButton(
+              key: const ValueKey<String>('about_diagnostics_button'),
+              tooltip: 'About & Diagnostics',
+              visualDensity: VisualDensity.compact,
+              constraints: const BoxConstraints.tightFor(
+                width: 36,
+                height: 36,
+              ),
+              padding: EdgeInsets.zero,
+              onPressed: _openAboutDialog,
+              icon: const Icon(Icons.info_outline, size: 20),
+            )
+          else
           Wrap(
             spacing: 8,
             runSpacing: 8,

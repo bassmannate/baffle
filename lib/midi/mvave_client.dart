@@ -284,6 +284,8 @@ class MvaveIrBoxClient {
     MvaveBackupService? backupService,
     Directory? targetDirectory,
     bool useRawFlash = true,
+    void Function(int completedSlots, int totalSlots)? onProgress,
+    bool Function()? isCancelled,
   }) {
     final service = backupService ?? _backupService;
     if (service == null) {
@@ -293,16 +295,31 @@ class MvaveIrBoxClient {
     }
 
     return _serialized(() async {
+      final stopwatch = Stopwatch()..start();
       final info = await _queryDeviceUnlocked();
       final active = await _readActiveSlotUnlocked();
       final names = parseMvaveNameTable(await _readNameTableRawUnlocked());
       final slotBlocks = <Uint8List>[];
 
+      void checkCancelled() {
+        if (isCancelled?.call() == true) {
+          _logger.info(
+            LogCategory.midi,
+            '32-slot M-Vave backup cancelled at '
+            '${slotBlocks.length}/${MvavePresetLayout.slotCount} slots '
+            '(${stopwatch.elapsedMilliseconds} ms, chunk=${readChunkSize}B).',
+          );
+          throw const MvaveBackupCancelledException();
+        }
+      }
+
       if (useRawFlash) {
         for (int i = 0; i < MvavePresetLayout.slotCount; i++) {
+          checkCancelled();
           slotBlocks.add(
             await _readRawFlashSlotUnlocked(i, chunkSize: readChunkSize),
           );
+          onProgress?.call(i + 1, MvavePresetLayout.slotCount);
         }
       } else {
         final originalWorking = await _readWorkingCopyRangeUnlocked(
@@ -312,6 +329,7 @@ class MvaveIrBoxClient {
         );
         try {
           for (int i = 0; i < MvavePresetLayout.slotCount; i++) {
+            checkCancelled();
             await _selectSlotUnlocked(i, verifyReadback: true);
             slotBlocks.add(
               await _readWorkingCopyRangeUnlocked(
@@ -320,6 +338,7 @@ class MvaveIrBoxClient {
                 chunkSize: readChunkSize,
               ),
             );
+            onProgress?.call(i + 1, MvavePresetLayout.slotCount);
           }
         } finally {
           await _selectSlotUnlocked(active.wireIndex, verifyReadback: true);
@@ -331,6 +350,8 @@ class MvaveIrBoxClient {
         }
       }
 
+      checkCancelled();
+
       final receipt = await service.writeBackup(
         slotBlocks: slotBlocks,
         deviceName: info.name,
@@ -338,6 +359,13 @@ class MvaveIrBoxClient {
         slotNames: names,
         method: useRawFlash ? 'raw-flash' : 'select',
         targetDirectory: targetDirectory,
+      );
+      stopwatch.stop();
+      _logger.info(
+        LogCategory.midi,
+        'Completed verified 32-slot backup in ${stopwatch.elapsedMilliseconds} ms '
+        '(chunk=${readChunkSize}B, method=${useRawFlash ? 'raw-flash' : 'select'}) '
+        '-> "${receipt.backupDirectoryPath}".',
       );
       _sessionBackupReceipt = receipt;
       return receipt;

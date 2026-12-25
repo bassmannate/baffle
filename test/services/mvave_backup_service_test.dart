@@ -154,6 +154,47 @@ void main() {
       expect(corruptRes.isValid, isFalse);
       expect(corruptRes.issues.any((m) => m.contains('Invalid manifest.json')), isTrue);
     });
+
+    test('findLatestVerifiedBackup returns newest valid receipt matching deviceName', () async {
+      final blocks = _makeValid32SlotBlocks();
+      expect(
+        await service.findLatestVerifiedBackup(deviceName: 'IR-BOX_010'),
+        isNull,
+      );
+
+      final older = Directory('${tempDir.path}/20261224_100000');
+      final newer = Directory('${tempDir.path}/20261225_120000');
+      final otherDevice = Directory('${tempDir.path}/20261226_120000');
+      final corruptedNewest = Directory('${tempDir.path}/20261227_120000');
+
+      await service.writeBackup(
+        slotBlocks: blocks,
+        deviceName: 'IR-BOX_010',
+        targetDirectory: older,
+      );
+      await service.writeBackup(
+        slotBlocks: blocks,
+        deviceName: 'IR-BOX_010',
+        targetDirectory: newer,
+      );
+      await service.writeBackup(
+        slotBlocks: blocks,
+        deviceName: 'OTHER_DEV',
+        targetDirectory: otherDevice,
+      );
+      await service.writeBackup(
+        slotBlocks: blocks,
+        deviceName: 'IR-BOX_010',
+        targetDirectory: corruptedNewest,
+      );
+      await File('${corruptedNewest.path}/slot_00.bin').delete();
+
+      final latest = await service.findLatestVerifiedBackup(
+        deviceName: 'IR-BOX_010',
+      );
+      expect(latest, isNotNull);
+      expect(latest!.backupDirectoryPath, newer.path);
+    });
   });
 }
 

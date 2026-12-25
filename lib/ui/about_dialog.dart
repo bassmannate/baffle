@@ -311,7 +311,8 @@ class _AboutDiagnosticsDialogState extends State<AboutDiagnosticsDialog> {
                               badgeColor: const Color(0xFFFBBF24),
                               details:
                                   '32 slots (01–32), 44.1 kHz / 24-bit Mono, '
-                                  '2,048 samples over USB-MIDI SysEx; native OS MIDI bridge pending Milestone 5C-2.',
+                                  '2,048 samples over USB-MIDI SysEx; read, inspect, slot-switch & '
+                                  '32-slot backup active (5C-2A), upload/save unlocks in 5C-2B.',
                             ),
                           ],
                         ),

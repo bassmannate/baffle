@@ -1,4 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Optional MIDI hardware feature so devices without MIDI can still install. -->
+    <uses-feature android:name="android.software.midi" android:required="false" />
     <application
         android:label="baffle"
         android:name="${applicationName}"

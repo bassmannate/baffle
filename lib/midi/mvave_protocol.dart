@@ -198,6 +198,16 @@ class MvaveTimeoutException extends MvaveMidiException {
   String toString() => 'MvaveTimeoutException: $message';
 }
 
+/// Exception thrown when a user cancels a multi-slot M-Vave backup between slots.
+class MvaveBackupCancelledException extends MvaveMidiException {
+  const MvaveBackupCancelledException([
+    super.message = '32-slot M-Vave backup cancelled by user.',
+  ]);
+
+  @override
+  String toString() => 'MvaveBackupCancelledException: $message';
+}
+
 /// Hard, non-bypassable safety guard enforced inside the serializer and client
 /// layers for all outgoing M-Vave frames, SysEx messages, and BLE UUID checks.
 abstract final class MvaveSafetyGuard {

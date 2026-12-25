@@ -148,10 +148,9 @@ class DeviceProfile {
   /// M-Vave IR Box profile with confirmed USB-MIDI protocol metadata (32 slots,
   /// 44.1 kHz / 24-bit mono / 2,048 samples, 8,192-byte preset blocks).
   ///
-  /// The pure-Dart protocol engine, safety guard, preset codec, and 32-slot
-  /// local backup service are implemented in Milestone 5C-1, while native OS
-  /// USB-MIDI bridges and in-app transfer UI remain disabled (`comingSoon: true`)
-  /// until Milestone 5C-2.
+  /// Milestone 5C-2A enables native USB-MIDI read, slot inspection, active-slot
+  /// switching, and verified 32-slot local backups; IR upload/save remains
+  /// gated behind Milestone 5C-2B after real-hardware backup verification.
   static const DeviceProfile mvaveIrBox = DeviceProfile(
     id: 'mvave_ir_box',
     name: 'M-Vave IR Box',
@@ -169,13 +168,14 @@ class DeviceProfile {
     supportsBakedToneShaping: true,
     hardwareCompanionToneControls: true,
     isHardwareVerified: false,
-    uiStatusBadge: 'USB-MIDI bridge pending (5C-2)',
+    uiStatusBadge: 'USB-MIDI Read & Backup',
     verificationNote:
-        'USB-MIDI protocol metadata confirmed (32 slots, 44.1 kHz / 24-bit mono / 2,048 samples); '
-        'in-app native USB-MIDI bridge and live read/write verification pending Milestone 5C-2.',
-    comingSoon: true,
+        'USB-MIDI read, slot inspection, active-slot switching, and verified '
+        '32-slot backup active (5C-2A); IR upload/save unlocks in 5C-2B after '
+        'backup verification.',
+    comingSoon: false,
     description:
-        '32 slots (01–32) · 44.1 kHz / 24-bit Mono / 2,048 smp · USB-MIDI (in-app bridge pending 5C-2)',
+        '32 slots (01–32) · 44.1 kHz / 24-bit Mono / 2,048 smp · USB-MIDI Read & Backup',
   );
 
   /// All registered hardware profiles in UI display order.

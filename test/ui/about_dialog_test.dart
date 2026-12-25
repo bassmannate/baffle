@@ -120,7 +120,7 @@ void main() {
     expect(
       find.descendant(
         of: dialog,
-        matching: find.text('USB-MIDI bridge pending (5C-2)'),
+        matching: find.text('USB-MIDI Read & Backup'),
       ),
       findsOneWidget,
     );

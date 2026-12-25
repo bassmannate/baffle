@@ -4,8 +4,10 @@ import 'package:flutter/material.dart';
 
 import 'services/diagnostic_logger.dart';
 import 'services/file_drop_service.dart';
+import 'services/mvave_backup_service.dart';
 import 'services/rig_bank_service.dart';
 import 'services/usb_drive_service.dart';
+import 'ui/mvave_manager_view.dart';
 import 'ui/slot_manager_screen.dart';
 
 void main() {
@@ -24,6 +26,10 @@ class BaffleApp extends StatelessWidget {
     this.logExportDirectoryOverride,
     this.enableDrivePolling = true,
     this.isAndroidOverride,
+    this.mvaveTransportFactory,
+    this.mvaveClientFactory,
+    this.mvaveBackupService,
+    this.mvaveBackupBaseDirectoryOverride,
   });
 
   final UsbDriveService? driveService;
@@ -34,6 +40,10 @@ class BaffleApp extends StatelessWidget {
   final Directory? logExportDirectoryOverride;
   final bool enableDrivePolling;
   final bool? isAndroidOverride;
+  final MvaveTransportFactory? mvaveTransportFactory;
+  final MvaveClientFactory? mvaveClientFactory;
+  final MvaveBackupService? mvaveBackupService;
+  final Directory? mvaveBackupBaseDirectoryOverride;
 
   @override
   Widget build(BuildContext context) {
@@ -72,6 +82,10 @@ class BaffleApp extends StatelessWidget {
         logExportDirectoryOverride: logExportDirectoryOverride,
         enableDrivePolling: enableDrivePolling,
         isAndroidOverride: isAndroidOverride,
+        mvaveTransportFactory: mvaveTransportFactory,
+        mvaveClientFactory: mvaveClientFactory,
+        mvaveBackupService: mvaveBackupService,
+        mvaveBackupBaseDirectoryOverride: mvaveBackupBaseDirectoryOverride,
       ),
     );
   }

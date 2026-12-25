@@ -8,6 +8,7 @@
 
 #include <memory>
 
+#include "midi_bridge.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -36,6 +37,9 @@ class FlutterWindow : public Win32Window {
   // engine's BinaryMessenger.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       file_drop_channel_;
+
+  // Native WinMM USB-MIDI bridge channel ("baffle/midi").
+  std::unique_ptr<WindowsMidiBridge> midi_bridge_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

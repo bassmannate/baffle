@@ -6,11 +6,13 @@
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
+#include "midi_bridge.h"
 
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
   FlMethodChannel* file_drop_channel;
+  LinuxMidiBridge* midi_bridge;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
@@ -133,6 +135,9 @@ static void my_application_activate(GApplication* application) {
   self->file_drop_channel = fl_method_channel_new(
       messenger, "baffle/file_drop", FL_METHOD_CODEC(codec));
 
+  delete self->midi_bridge;
+  self->midi_bridge = new LinuxMidiBridge(messenger);
+
   static char kUriListTarget[] = "text/uri-list";
   static const GtkTargetEntry targets[] = {
       {kUriListTarget, 0, 0},
@@ -177,9 +182,9 @@ static void my_application_startup(GApplication* application) {
 
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application shutdown.
+  MyApplication* self = MY_APPLICATION(application);
+  delete self->midi_bridge;
+  self->midi_bridge = nullptr;
 
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }
@@ -188,6 +193,8 @@ static void my_application_shutdown(GApplication* application) {
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  delete self->midi_bridge;
+  self->midi_bridge = nullptr;
   g_clear_object(&self->file_drop_channel);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
@@ -203,6 +210,7 @@ static void my_application_class_init(MyApplicationClass* klass) {
 
 static void my_application_init(MyApplication* self) {
   self->file_drop_channel = nullptr;
+  self->midi_bridge = nullptr;
 }
 
 MyApplication* my_application_new() {

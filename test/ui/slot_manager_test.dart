@@ -121,12 +121,12 @@ void main() {
       expect(find.text(label), findsOneWidget);
     }
 
-    // Open device profile dropdown and confirm M-Vave IR Box is disabled pending 5C-2 native bridge
+    // Open device profile dropdown and confirm M-Vave IR Box is selectable in 5C-2A Read & Backup mode
     await tester.tap(find.byKey(const ValueKey<String>('device_profile_dropdown')));
     await tester.pumpAndSettle();
     expect(find.text('M-Vave IR Box'), findsOneWidget);
     expect(
-      find.text('USB-MIDI bridge pending (5C-2)'),
+      find.text('USB-MIDI Read & Backup'),
       findsOneWidget,
     );
   }, timeout: const Timeout(Duration(seconds: 15)));

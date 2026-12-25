@@ -113,13 +113,30 @@ Referenced from MIT-licensed [mvave-irbox-tools](https://github.com/marco-jardim
 - **Hard Safety Refusals**: Never issue command `0x21` (ERASE), writes to `0x7xxxxxxx`, OTA SysEx (`F0 22 24 35 7F F7`), or BLE OTA UUIDs (`ae00`–`ae02`).
 - **Mandatory Auto-Backup**: Automatically back up all 32 slots (`slot_00.bin`–`slot_31.bin` + `manifest.json`) locally before any persistent write. Backups stay local and gitignored (factory IRs belong to M-Vave).
 
-### 5D. Pending M-Vave IR Box Smoke Tests (Milestone 5C)
+### 5D. Live Linux Mint 5C-2A Hardware Verification Checklist (Read & Backup Gate)
 
-- [ ] **Windows WinMM Port Name**: Confirm Windows MIDI port name (`USB-Midi` vs `SINCO`) and port selection hint matching on Windows hardware.
-- [ ] **Android `MidiManager` USB-OTG**: Confirm USB-MIDI enumeration and SysEx framing over USB-OTG on Android.
-- [ ] **Live Read Verification**: Confirm full 544-byte name table read (`type 5`, `0x80000000`) and full 32-slot backup dump (`type 5`, `0x70000000`–`0x7003FFFF`) on physical hardware.
-- [ ] **Live Write / Refresh / Save / Select Verification**: Confirm RAM working-copy write (173-byte chunks), Refresh (`0xA0000000`), Save (`0xF0000000 + slot`), and Select (`0xE0000000 + i`) preserve untouched padding/flags and play back cleanly after power-cycle.
-- [ ] **Safety Guard Verification**: Verify hard refusals block `0x21`, `0x7xxxxxxx` writes, and OTA SysEx, and that mandatory 32-slot auto-backup completes before any persistent write.
+> **Safety Gate**: Milestone 5C-2A exposes **read, inspect, slot-switch, and 32-slot backup only**. IR upload/save unlocks in **5C-2B** only after confirming a verified real-hardware 32-slot backup below. *(Windows WinMM and Android `MidiManager` runtime verification are pending GitHub Actions CI builds and physical hardware tests.)*
+
+- [ ] **Port Detection**: Close CubeSuite / any DAW or MIDI monitor, plug in the M-Vave IR Box over USB, launch Baffle (`./build/linux/x64/debug/bundle/baffle`), switch profile dropdown to **M-Vave IR Box**, and confirm `SINCO MIDI 1 (hw:X,0,0)` is listed and auto-selected with ★. *(Optional check: open the port in another tool first and confirm Baffle displays the inline `portBusy` message mentioning CubeSuite/DAW.)*
+- [ ] **Connect & Identify**: Click **Connect** and confirm:
+  - Device summary card displays `IR-BOX_010` and the live active slot (`Active: Slot XX`).
+  - Safety banner reads *"Read & backup active — IR upload/save unlocks in 5C-2B after backup verification."*
+  - No upload or save-to-flash buttons are present.
+- [ ] **Single 544-Byte Name Table Read**: Confirm all 32 preset rows (`01`–`32`) populate cleanly from the single 544-byte read and the active row is highlighted.
+- [ ] **Slot Waveform & Metadata Inspect (Read-Only)**: Tap several slots (including a factory slot if `cab_on = 0xFF` is present) and confirm:
+  - `IrWaveformPreview` renders the waveform and `2,048 smp · 46.4 ms · ... dBFS`.
+  - Read-only metadata shows `Volume (0x2B)` (`0–127`), `cab_on (0x11)` (`On (1)` / `Off (0)` / `Factory (0xFF)`), and `eq_on (0x12)`.
+- [ ] **Active-Slot Switch (`selectSlot`)**: Select a different slot and click **Activate Slot**. Confirm the pedal hardware switches live to that slot and the `Active: Slot XX` badge updates without writing flash.
+- [ ] **Full 32-Slot Backup & Integrity Check**: Click **Back Up All 32 Slots**, observe live progress (`Slot x / 32`), and confirm completion shows the green **`32 slots · CRC32 verified`** badge plus elapsed time and destination path (`~/.local/share/baffle/mvave_backups/<YYYYMMDD_HHMMSS>` or `$XDG_DATA_HOME/baffle/mvave_backups/...`). Verify on disk:
+  - Exactly 32 files `slot_00.bin`–`slot_31.bin`, each **8,192 bytes**.
+  - Valid `manifest.json` (`"slotCount": 32`, `"slotByteLength": 8192`, IEEE 802.3 CRC32 entries).
+  - Disconnect & reconnect Baffle and confirm the verified receipt badge is automatically re-detected from disk.
+
+### 5E. Pending Cross-Platform M-Vave Smoke Tests
+
+- [ ] **Windows WinMM Port Name & Runtime** *(pending CI build & Windows hardware)*: Confirm Windows MIDI port name (`USB-Midi` vs `SINCO`), port hint matching, SysEx read/inspect, slot-switch, and 32-slot backup on Windows hardware.
+- [ ] **Android `MidiManager` USB-OTG** *(pending CI build & Android hardware)*: Confirm USB-MIDI enumeration, async `openDevice`, SysEx reassembly, unplug handling, and 32-slot backup over USB-OTG on Android.
+- [ ] **Live Write / Refresh / Save Verification** *(Milestone 5C-2B)*: Confirm RAM working-copy write (173-byte chunks), Refresh (`0xA0000000`), Save (`0xF0000000 + slot`), and untouched padding/flag preservation after power-cycle.
 
 ---
 

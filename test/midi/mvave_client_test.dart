@@ -306,5 +306,41 @@ void main() {
         throwsA(isA<MvaveSafetyException>()),
       );
     });
+
+    test('createVerifiedBackup reports progress, logs duration+chunkSize, and supports cancel', () async {
+      final progress = <(int, int)>[];
+      final receipt = await client.createVerifiedBackup(
+        onProgress: (done, total) => progress.add((done, total)),
+      );
+      expect(receipt.isValid, isTrue);
+      expect(progress, hasLength(32));
+      expect(progress.first, (1, 32));
+      expect(progress.last, (32, 32));
+      expect(
+        logger.entries.any(
+          (e) =>
+              e.category == LogCategory.midi &&
+              e.message.contains('Completed verified 32-slot backup in') &&
+              e.message.contains('chunk='),
+        ),
+        isTrue,
+      );
+
+      // Cancel between slots writes no partial backup directory.
+      int seen = 0;
+      await expectLater(
+        () => client.createVerifiedBackup(
+          onProgress: (done, _) => seen = done,
+          isCancelled: () => seen >= 3,
+          targetDirectory: Directory('${tempDir.path}/cancelled_backup'),
+        ),
+        throwsA(isA<MvaveBackupCancelledException>()),
+      );
+      expect(seen, 3);
+      expect(
+        await Directory('${tempDir.path}/cancelled_backup').exists(),
+        isFalse,
+      );
+    });
   });
 }

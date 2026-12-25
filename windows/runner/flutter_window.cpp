@@ -39,6 +39,9 @@ bool FlutterWindow::OnCreate() {
           flutter_controller_->engine()->messenger(), "baffle/file_drop",
           &flutter::StandardMethodCodec::GetInstance());
 
+  midi_bridge_ = std::make_unique<WindowsMidiBridge>(
+      flutter_controller_->engine()->messenger(), GetHandle());
+
   // Enable Win32 shell file/folder drops (WM_DROPFILES) on the top-level
   // window. Because Flutter's child HWND does not register an OLE IDropTarget,
   // Windows routes shell drops over the client area up to this top-level HWND
@@ -64,6 +67,9 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::OnDestroy() {
   if (GetHandle() != nullptr) {
     ::DragAcceptFiles(GetHandle(), FALSE);
+  }
+  if (midi_bridge_) {
+    midi_bridge_ = nullptr;
   }
   if (file_drop_channel_) {
     file_drop_channel_ = nullptr;
@@ -93,6 +99,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;
+
+    case kWmBaffleMidiEvent:
+      if (midi_bridge_) {
+        midi_bridge_->DrainEvents();
+      }
+      return 0;
 
     case WM_DROPFILES: {
       HDROP hdrop = reinterpret_cast<HDROP>(wparam);

@@ -86,9 +86,9 @@ void main() {
       expect(mvave.supportsBakedToneShaping, isTrue);
       expect(mvave.hardwareCompanionToneControls, isTrue);
       expect(mvave.isHardwareVerified, isFalse);
-      expect(mvave.uiStatusBadge, 'USB-MIDI bridge pending (5C-2)');
-      expect(mvave.verificationNote, contains('pending Milestone 5C-2'));
-      expect(mvave.comingSoon, isTrue);
+      expect(mvave.uiStatusBadge, 'USB-MIDI Read & Backup');
+      expect(mvave.verificationNote, contains('5C-2A'));
+      expect(mvave.comingSoon, isFalse);
     });
   });
 
