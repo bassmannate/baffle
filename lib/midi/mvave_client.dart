@@ -52,6 +52,112 @@ class MvaveSlotSelection {
   String get displayLabel => displaySlot.toString().padLeft(2, '0');
 }
 
+/// Ordered stages of a backup-gated M-Vave slot write or restore lifecycle.
+enum MvaveWriteStage {
+  selectingSlot,
+  readingBaseline,
+  writingRam,
+  refreshing,
+  savingToFlash,
+  verifyingFlash,
+}
+
+/// Progress snapshot emitted during [MvaveIrBoxClient.uploadIrAndSave] and
+/// [MvaveIrBoxClient.restoreSlotFromBackup].
+class MvaveWriteProgress {
+  const MvaveWriteProgress({
+    required this.stage,
+    required this.completedChunks,
+    required this.totalChunks,
+    required this.message,
+  });
+
+  final MvaveWriteStage stage;
+  final int completedChunks;
+  final int totalChunks;
+  final String message;
+}
+
+/// Progress listener for single-slot write/restore operations.
+typedef MvaveWriteProgressCallback = void Function(MvaveWriteProgress progress);
+
+/// Single region mismatch discovered during post-save raw-flash verification.
+class MvaveVerificationMismatch {
+  const MvaveVerificationMismatch({
+    required this.region,
+    required this.detail,
+  });
+
+  /// Logical preset region name (e.g., `name`, `cab_on`, `ir_payload`, `eq_block`).
+  final String region;
+
+  /// Human-readable description of what differed (never dumps raw IR bytes).
+  final String detail;
+
+  @override
+  String toString() => '$region: $detail';
+}
+
+/// Structured result of reading back a saved slot from raw flash
+/// (`type 5`, `0x70000000 + wireSlot * 8192`) and comparing against the expected
+/// 8,192-byte preset block and 544-byte name table.
+class MvaveVerificationResult {
+  const MvaveVerificationResult({
+    required this.wireSlot,
+    required this.passedRegions,
+    required this.mismatches,
+    this.readbackRawBytes,
+    this.readbackPreset,
+  });
+
+  final int wireSlot;
+  final List<String> passedRegions;
+  final List<MvaveVerificationMismatch> mismatches;
+  final Uint8List? readbackRawBytes;
+  final MvavePresetBlock? readbackPreset;
+
+  /// True only when zero mismatches were detected across all checked regions.
+  bool get isVerified => mismatches.isEmpty;
+
+  /// Concise summary suitable for banners and diagnostic logs.
+  String describeSummary() {
+    if (isVerified) {
+      return 'Slot ${formatDisplaySlot(wireSlot)} verified on flash '
+          '(${passedRegions.length} regions matched).';
+    }
+    final detail = mismatches.map((m) => '${m.region}: ${m.detail}').join('; ');
+    return 'Slot ${formatDisplaySlot(wireSlot)} flash verification failed '
+        '(${mismatches.length} mismatch(es)): $detail';
+  }
+}
+
+/// Structured outcome of a backup-gated single-slot IR upload or restore.
+class MvaveWriteResult {
+  const MvaveWriteResult({
+    required this.wireSlot,
+    required this.writtenPreset,
+    required this.verification,
+    required this.ramChunksWritten,
+    required this.appliedRefreshModes,
+    required this.elapsed,
+  });
+
+  final int wireSlot;
+  final MvavePresetBlock writtenPreset;
+  final MvaveVerificationResult verification;
+  final int ramChunksWritten;
+  final List<int> appliedRefreshModes;
+  final Duration elapsed;
+
+  /// True when raw-flash read-back matched every checked region verbatim.
+  bool get isVerified => verification.isVerified;
+
+  /// Verified preset block read back from flash when available; falls back to
+  /// [writtenPreset] if raw read-back could not be parsed.
+  MvavePresetBlock get verifiedPreset =>
+      verification.readbackPreset ?? writtenPreset;
+}
+
 /// Pure-Dart M-Vave IR Box protocol client operating over [MvaveMidiTransport].
 class MvaveIrBoxClient {
   MvaveIrBoxClient({
@@ -484,23 +590,27 @@ class MvaveIrBoxClient {
     });
   }
 
-  /// Full safe IR upload lifecycle for target slot [wireSlot] (`0..31`):
+  /// Full safe single-slot IR upload lifecycle for target slot [wireSlot] (`0..31`):
   /// 1. Enforces verified 32-slot backup gate BEFORE sending any MIDI frames.
-  /// 2. Selects [wireSlot] and reads its current 8,192-byte block.
-  /// 3. Rebuilds the 8,192-byte block preserving all untouched bytes (`0xFF`
-  ///    padding, `cab_on`, `eq_on`, `volume`, 40-byte EQ block).
-  /// 4. Writes the 6,164-byte IR block (`0x0018`) and 24-byte header (`0x0000`)
-  ///    to RAM working copy in 173-byte chunks.
+  /// 2. Selects [wireSlot] if it is not already the active slot.
+  /// 3. Rebuilds the 8,192-byte block from [baselinePreset] (or live working
+  ///    copy), preserving ALL untouched bytes verbatim (`volume`, `cab_on` raw
+  ///    byte including `0xFF`, `eq_on`, 40-byte EQ block, and `0xFF` padding).
+  /// 4. Writes the 24-byte header (`0x0000`) and 6,164-byte CAB+IR block
+  ///    (`0x0018`) to RAM working copy in 173-byte chunks.
   /// 5. Applies `Refresh(1)` (`0xA0000000`, `[1]`).
   /// 6. Persists to flash via `Save` (`0xF0000000 + wireSlot`, `[0x00]`).
-  Future<MvavePresetBlock> uploadIrAndSave({
+  /// 7. Reads back raw flash (`0x70000000 + wireSlot * 8192`) strictly read-only
+  ///    plus the 544-byte name table and returns a typed [MvaveWriteResult].
+  Future<MvaveWriteResult> uploadIrAndSave({
     required int wireSlot,
     required List<double> normalizedSamples,
     String? name,
     int? cabOnRawOverride,
+    MvavePresetBlock? baselinePreset,
     MvaveBackupReceipt? backupReceipt,
     MvaveBackupService? backupService,
-    bool verifyReadback = true,
+    MvaveWriteProgressCallback? onProgress,
   }) {
     validateWireSlotIndex(wireSlot);
     if (normalizedSamples.length != MvavePresetLayout.irSampleCount) {
@@ -515,30 +625,399 @@ class MvaveIrBoxClient {
     }
 
     return _serialized(() async {
+      final stopwatch = Stopwatch()..start();
       // Gate persistent writes BEFORE mutating any device state.
       await _assertBackupGateUnlocked(
         backupReceipt: backupReceipt,
         backupService: backupService,
       );
 
-      await _selectSlotUnlocked(wireSlot, verifyReadback: true);
-      await _stageIrInWorkingCopyUnlocked(
-        normalizedSamples: normalizedSamples,
+      final active = await _readActiveSlotUnlocked();
+      if (active.wireIndex != wireSlot) {
+        onProgress?.call(
+          MvaveWriteProgress(
+            stage: MvaveWriteStage.selectingSlot,
+            completedChunks: 0,
+            totalChunks: 0,
+            message: 'Selecting Slot ${formatDisplaySlot(wireSlot)}...',
+          ),
+        );
+        await _selectSlotUnlocked(wireSlot, verifyReadback: true);
+      }
+
+      final MvavePresetBlock baseline;
+      if (baselinePreset != null) {
+        baseline = baselinePreset;
+      } else {
+        onProgress?.call(
+          const MvaveWriteProgress(
+            stage: MvaveWriteStage.readingBaseline,
+            completedChunks: 0,
+            totalChunks: 0,
+            message: 'Reading current slot working copy...',
+          ),
+        );
+        final currentRaw = await _readWorkingCopyRangeUnlocked(
+          0,
+          MvavePresetLayout.presetLength,
+          chunkSize: readChunkSize,
+        );
+        baseline = MvavePresetBlock.parse(currentRaw, validateMagic: true);
+      }
+
+      final expected = baseline.withIrSamplesNormalized(
+        normalizedSamples,
         name: name,
-        cabOnRawOverride: cabOnRawOverride,
-        verifyReadback: verifyReadback,
+        cabOnRaw: cabOnRawOverride,
       );
-      final saved = await _saveCurrentlyActiveSlotUnlocked(
+
+      final headerBytes = expected.headerBytes;
+      final irBlockBytes = expected.irBlockBytes;
+      final totalChunks = _countWriteChunks(headerBytes.length) +
+          _countWriteChunks(irBlockBytes.length);
+      int sentChunks = 0;
+
+      void reportChunk(int _) {
+        sentChunks++;
+        onProgress?.call(
+          MvaveWriteProgress(
+            stage: MvaveWriteStage.writingRam,
+            completedChunks: sentChunks,
+            totalChunks: totalChunks,
+            message: 'Writing RAM ($sentChunks/$totalChunks chunks)...',
+          ),
+        );
+      }
+
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.writingRam,
+          completedChunks: 0,
+          totalChunks: totalChunks,
+          message: 'Writing RAM (0/$totalChunks chunks)...',
+        ),
+      );
+
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvavePresetLayout.headerOffset,
+        data: headerBytes,
+        onChunkSent: reportChunk,
+      );
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvavePresetLayout.irBlockOffset,
+        data: irBlockBytes,
+        onChunkSent: reportChunk,
+      );
+
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.refreshing,
+          completedChunks: sentChunks,
+          totalChunks: totalChunks,
+          message: 'Refreshing (mode 1)...',
+        ),
+      );
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvaveAddress.refresh,
+        data: Uint8List.fromList(<int>[MvaveRefreshMode.ir]),
+      );
+
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.savingToFlash,
+          completedChunks: sentChunks,
+          totalChunks: totalChunks,
+          message: 'Saving Slot ${formatDisplaySlot(wireSlot)} to flash...',
+        ),
+      );
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvaveAddress.saveBase + wireSlot,
+        data: Uint8List.fromList(const <int>[0x00]),
+      );
+
+      if (saveSettleDelay > Duration.zero) {
+        await Future<void>.delayed(saveSettleDelay);
+      }
+
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.verifyingFlash,
+          completedChunks: sentChunks,
+          totalChunks: totalChunks,
+          message: 'Verifying flash read-back...',
+        ),
+      );
+      final verification = await _verifyRawFlashSlotUnlocked(
         wireSlot: wireSlot,
-        name: name,
-        verifyReadback: verifyReadback,
+        expected: expected,
       );
-      _logger.info(
-        LogCategory.midi,
-        'Uploaded 2,048-sample IR and saved M-Vave slot '
-        '${formatDisplaySlot(wireSlot)} (wire $wireSlot, name="${saved.name}").',
+      stopwatch.stop();
+
+      if (verification.isVerified) {
+        _logger.info(
+          LogCategory.midi,
+          'Uploaded IR and verified M-Vave slot '
+          '${formatDisplaySlot(wireSlot)} (wire $wireSlot, '
+          'name="${expected.name}", '
+          'cab_on=0x${_hexByte(expected.cabOnRaw)}, '
+          'vol=${expected.volume}, '
+          '${sentChunks} chunks, ${stopwatch.elapsedMilliseconds} ms).',
+        );
+      } else {
+        _logger.error(
+          LogCategory.midi,
+          'Post-save verification mismatch on M-Vave slot '
+          '${formatDisplaySlot(wireSlot)} (wire $wireSlot): '
+          '${verification.mismatches.map((m) => m.region).join(', ')} '
+          '(${stopwatch.elapsedMilliseconds} ms).',
+        );
+      }
+
+      return MvaveWriteResult(
+        wireSlot: wireSlot,
+        writtenPreset: expected,
+        verification: verification,
+        ramChunksWritten: sentChunks,
+        appliedRefreshModes: const <int>[MvaveRefreshMode.ir],
+        elapsed: stopwatch.elapsed,
       );
-      return saved;
+    });
+  }
+
+  /// Restores a **single** slot ([wireSlot], `0..31`) from a verified local
+  /// 32-slot backup directory and verifies the result via raw-flash read-back.
+  ///
+  /// Writes only to the RAM working copy (`0x0000..0x1FFF`), applies
+  /// `Refresh(1)` (plus `Refresh(2)` ONLY if the 40-byte EQ block differs from
+  /// the live working copy), persists via `Save(wireSlot)`, and verifies every
+  /// region on flash (including `cab_on = 0xFF`). Never writes to `0x7xxxxxxx`.
+  Future<MvaveWriteResult> restoreSlotFromBackup({
+    required int wireSlot,
+    Directory? backupDirectory,
+    MvaveBackupReceipt? backupReceipt,
+    MvaveBackupService? backupService,
+    MvaveWriteProgressCallback? onProgress,
+  }) {
+    validateWireSlotIndex(wireSlot);
+    final service = backupService ?? _backupService;
+    if (service == null) {
+      throw const MvaveBackupRequiredException(
+        'No MvaveBackupService configured to restore from a verified backup.',
+      );
+    }
+
+    return _serialized(() async {
+      final stopwatch = Stopwatch()..start();
+      await _assertBackupGateUnlocked(
+        backupReceipt: backupReceipt,
+        backupService: service,
+      );
+
+      final effectiveReceipt = backupReceipt ?? _sessionBackupReceipt!;
+      final dir = backupDirectory ?? Directory(effectiveReceipt.backupDirectoryPath);
+      final loadedSlot = await service.readVerifiedSlot(
+        dir,
+        wireSlot,
+        validatePresetMagic: true,
+      );
+
+      if (_lastQueriedDeviceName != null &&
+          loadedSlot.deviceName != null &&
+          loadedSlot.deviceName != _lastQueriedDeviceName) {
+        throw MvaveBackupRequiredException(
+          'Refusing restore: backup is for "${loadedSlot.deviceName}", '
+          'connected device is "$_lastQueriedDeviceName".',
+        );
+      }
+
+      final expected = loadedSlot.preset;
+
+      final active = await _readActiveSlotUnlocked();
+      if (active.wireIndex != wireSlot) {
+        onProgress?.call(
+          MvaveWriteProgress(
+            stage: MvaveWriteStage.selectingSlot,
+            completedChunks: 0,
+            totalChunks: 0,
+            message: 'Selecting Slot ${formatDisplaySlot(wireSlot)}...',
+          ),
+        );
+        await _selectSlotUnlocked(wireSlot, verifyReadback: true);
+      }
+
+      onProgress?.call(
+        const MvaveWriteProgress(
+          stage: MvaveWriteStage.readingBaseline,
+          completedChunks: 0,
+          totalChunks: 0,
+          message: 'Reading current slot working copy...',
+        ),
+      );
+      final currentRaw = await _readWorkingCopyRangeUnlocked(
+        0,
+        MvavePresetLayout.presetLength,
+        chunkSize: readChunkSize,
+      );
+      final currentBlock = MvavePresetBlock.parse(currentRaw, validateMagic: true);
+
+      final eqDiffers = !_bytesEqual(currentBlock.eqBytes, expected.eqBytes);
+      final padding1Differs =
+          !_bytesEqual(currentBlock.padding1, expected.padding1);
+      final padding2Differs =
+          !_bytesEqual(currentBlock.padding2, expected.padding2);
+
+      final headerBytes = expected.headerBytes;
+      final irBlockBytes = expected.irBlockBytes;
+      final totalChunks = _countWriteChunks(headerBytes.length) +
+          _countWriteChunks(irBlockBytes.length) +
+          (eqDiffers ? _countWriteChunks(expected.eqBytes.length) : 0) +
+          (padding1Differs ? _countWriteChunks(expected.padding1.length) : 0) +
+          (padding2Differs ? _countWriteChunks(expected.padding2.length) : 0);
+
+      int sentChunks = 0;
+      void reportChunk(int _) {
+        sentChunks++;
+        onProgress?.call(
+          MvaveWriteProgress(
+            stage: MvaveWriteStage.writingRam,
+            completedChunks: sentChunks,
+            totalChunks: totalChunks,
+            message: 'Writing RAM ($sentChunks/$totalChunks chunks)...',
+          ),
+        );
+      }
+
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.writingRam,
+          completedChunks: 0,
+          totalChunks: totalChunks,
+          message: 'Writing RAM (0/$totalChunks chunks)...',
+        ),
+      );
+
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvavePresetLayout.headerOffset,
+        data: headerBytes,
+        onChunkSent: reportChunk,
+      );
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvavePresetLayout.irBlockOffset,
+        data: irBlockBytes,
+        onChunkSent: reportChunk,
+      );
+      if (padding1Differs) {
+        await _writeChunkedUnlocked(
+          regionType: MvaveRegionType.usr,
+          baseAddress: MvavePresetLayout.padding1Offset,
+          data: expected.padding1,
+          onChunkSent: reportChunk,
+        );
+      }
+      if (eqDiffers) {
+        await _writeChunkedUnlocked(
+          regionType: MvaveRegionType.usr,
+          baseAddress: MvavePresetLayout.eqOffset,
+          data: expected.eqBytes,
+          onChunkSent: reportChunk,
+        );
+      }
+      if (padding2Differs) {
+        await _writeChunkedUnlocked(
+          regionType: MvaveRegionType.usr,
+          baseAddress: MvavePresetLayout.padding2Offset,
+          data: expected.padding2,
+          onChunkSent: reportChunk,
+        );
+      }
+
+      final refreshModes = <int>[MvaveRefreshMode.ir];
+      if (eqDiffers) {
+        refreshModes.add(MvaveRefreshMode.eq);
+      }
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.refreshing,
+          completedChunks: sentChunks,
+          totalChunks: totalChunks,
+          message: eqDiffers
+              ? 'Refreshing (modes 1 & 2)...'
+              : 'Refreshing (mode 1)...',
+        ),
+      );
+      for (final mode in refreshModes) {
+        await _writeChunkedUnlocked(
+          regionType: MvaveRegionType.usr,
+          baseAddress: MvaveAddress.refresh,
+          data: Uint8List.fromList(<int>[mode]),
+        );
+      }
+
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.savingToFlash,
+          completedChunks: sentChunks,
+          totalChunks: totalChunks,
+          message: 'Saving restored Slot ${formatDisplaySlot(wireSlot)} to flash...',
+        ),
+      );
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvaveAddress.saveBase + wireSlot,
+        data: Uint8List.fromList(const <int>[0x00]),
+      );
+
+      if (saveSettleDelay > Duration.zero) {
+        await Future<void>.delayed(saveSettleDelay);
+      }
+
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.verifyingFlash,
+          completedChunks: sentChunks,
+          totalChunks: totalChunks,
+          message: 'Verifying restored flash read-back...',
+        ),
+      );
+      final verification = await _verifyRawFlashSlotUnlocked(
+        wireSlot: wireSlot,
+        expected: expected,
+      );
+      stopwatch.stop();
+
+      if (verification.isVerified) {
+        _logger.info(
+          LogCategory.midi,
+          'Restored and verified M-Vave slot ${formatDisplaySlot(wireSlot)} '
+          '(wire $wireSlot, name="${expected.name}", '
+          'cab_on=0x${_hexByte(expected.cabOnRaw)}, '
+          'eqRefreshed=$eqDiffers, crc32=${loadedSlot.crc32}, '
+          '${sentChunks} chunks, ${stopwatch.elapsedMilliseconds} ms).',
+        );
+      } else {
+        _logger.error(
+          LogCategory.midi,
+          'Post-restore verification mismatch on M-Vave slot '
+          '${formatDisplaySlot(wireSlot)} (wire $wireSlot): '
+          '${verification.mismatches.map((m) => m.region).join(', ')} '
+          '(${stopwatch.elapsedMilliseconds} ms).',
+        );
+      }
+
+      return MvaveWriteResult(
+        wireSlot: wireSlot,
+        writtenPreset: expected,
+        verification: verification,
+        ramChunksWritten: sentChunks,
+        appliedRefreshModes: List<int>.unmodifiable(refreshModes),
+        elapsed: stopwatch.elapsed,
+      );
     });
   }
 
@@ -806,29 +1285,262 @@ class MvaveIrBoxClient {
     }
 
     if (verifyReadback) {
-      final names = parseMvaveNameTable(await _readNameTableRawUnlocked());
-      final expectedName =
-          workingBlock.name.isEmpty ? null : workingBlock.name;
-      if (names[wireSlot] != expectedName) {
-        throw MvaveDeviceException(
-          'Post-save name table mismatch for slot '
-          '${formatDisplaySlot(wireSlot)}: expected "$expectedName", '
-          'got "${names[wireSlot]}".',
-        );
-      }
-      final flashBytes = await _readRawFlashSlotUnlocked(
-        wireSlot,
-        chunkSize: readChunkSize,
+      final verification = await _verifyRawFlashSlotUnlocked(
+        wireSlot: wireSlot,
+        expected: workingBlock,
       );
-      if (!_bytesEqual(flashBytes, workingBlock.rawBytes)) {
-        throw MvaveDeviceException(
-          'Post-save flash verification mismatch on slot '
-          '${formatDisplaySlot(wireSlot)}.',
-        );
+      if (!verification.isVerified) {
+        throw MvaveDeviceException(verification.describeSummary());
       }
     }
 
     return workingBlock;
+  }
+
+  /// Reads back [wireSlot] strictly read-only from raw preset flash
+  /// (`type 5`, `0x70000000 + wireSlot * 8192`) and the 544-byte name table,
+  /// comparing every region against [expected] without dumping raw IR bytes.
+  Future<MvaveVerificationResult> _verifyRawFlashSlotUnlocked({
+    required int wireSlot,
+    required MvavePresetBlock expected,
+  }) async {
+    final passedRegions = <String>[];
+    final mismatches = <MvaveVerificationMismatch>[];
+
+    final flashBytes = await _readRawFlashSlotUnlocked(
+      wireSlot,
+      chunkSize: readChunkSize,
+    );
+    if (flashBytes.length != MvavePresetLayout.presetLength) {
+      mismatches.add(
+        MvaveVerificationMismatch(
+          region: 'length',
+          detail:
+              'expected ${MvavePresetLayout.presetLength} B, got ${flashBytes.length} B',
+        ),
+      );
+      return MvaveVerificationResult(
+        wireSlot: wireSlot,
+        passedRegions: List<String>.unmodifiable(passedRegions),
+        mismatches: List<MvaveVerificationMismatch>.unmodifiable(mismatches),
+        readbackRawBytes: flashBytes,
+      );
+    }
+    passedRegions.add('length');
+
+    final expectedBytes = expected.rawBytes;
+
+    // Magic markers ("patch" at 19..23 and "CAB\0" at 24..27).
+    final hasPatch = _matchesSlice(
+      flashBytes,
+      MvavePresetLayout.patchMagicOffset,
+      MvavePresetLayout.patchMagic,
+    );
+    final hasCab = _matchesSlice(
+      flashBytes,
+      MvavePresetLayout.irBlockOffset,
+      MvavePresetLayout.cabMagic,
+    );
+    if (!hasPatch || !hasCab) {
+      final missing = <String>[
+        if (!hasPatch) '"patch" (0x0013)',
+        if (!hasCab) '"CAB\\0" (0x0018)',
+      ];
+      mismatches.add(
+        MvaveVerificationMismatch(
+          region: 'magic',
+          detail: 'missing magic marker(s): ${missing.join(', ')}',
+        ),
+      );
+    } else {
+      passedRegions.add('magic');
+    }
+
+    // 17-byte name field (0x0000..0x0010).
+    if (_rangesEqual(flashBytes, expectedBytes, 0, MvavePresetLayout.nameStride)) {
+      passedRegions.add('name');
+    } else {
+      final actualName = decodeMvaveNameField(
+            Uint8List.sublistView(flashBytes, 0, MvavePresetLayout.nameStride),
+          ) ??
+          '';
+      mismatches.add(
+        MvaveVerificationMismatch(
+          region: 'name',
+          detail: 'expected "${expected.name}", got "$actualName"',
+        ),
+      );
+    }
+
+    // cab_on raw byte (0x0011).
+    final actualCabOn = flashBytes[MvavePresetLayout.cabOnOffset];
+    if (actualCabOn == expected.cabOnRaw) {
+      passedRegions.add('cab_on');
+    } else {
+      mismatches.add(
+        MvaveVerificationMismatch(
+          region: 'cab_on',
+          detail:
+              'expected 0x${_hexByte(expected.cabOnRaw)}, got 0x${_hexByte(actualCabOn)}',
+        ),
+      );
+    }
+
+    // eq_on raw byte (0x0012).
+    final actualEqOn = flashBytes[MvavePresetLayout.eqOnOffset];
+    if (actualEqOn == expected.eqOnRaw) {
+      passedRegions.add('eq_on');
+    } else {
+      mismatches.add(
+        MvaveVerificationMismatch(
+          region: 'eq_on',
+          detail:
+              'expected 0x${_hexByte(expected.eqOnRaw)}, got 0x${_hexByte(actualEqOn)}',
+        ),
+      );
+    }
+
+    // CAB header & volume (0x001C..0x002B).
+    final cabHeaderLen =
+        MvavePresetLayout.irSamplesOffset - MvavePresetLayout.cabNameOffset;
+    if (_rangesEqual(
+      flashBytes,
+      expectedBytes,
+      MvavePresetLayout.cabNameOffset,
+      cabHeaderLen,
+    )) {
+      passedRegions.add('cab_header_volume');
+    } else {
+      final actualVol = flashBytes[MvavePresetLayout.volumeOffset];
+      final volNote = actualVol != expected.volume
+          ? 'volume expected ${expected.volume}, got $actualVol'
+          : _describeRangeDiff(
+              flashBytes,
+              expectedBytes,
+              MvavePresetLayout.cabNameOffset,
+              cabHeaderLen,
+            );
+      mismatches.add(
+        MvaveVerificationMismatch(
+          region: 'cab_header_volume',
+          detail: volNote,
+        ),
+      );
+    }
+
+    // 6,144-byte IR payload (0x002C..0x182B).
+    if (_rangesEqual(
+      flashBytes,
+      expectedBytes,
+      MvavePresetLayout.irSamplesOffset,
+      MvavePresetLayout.irByteLength,
+    )) {
+      passedRegions.add('ir_payload');
+    } else {
+      mismatches.add(
+        MvaveVerificationMismatch(
+          region: 'ir_payload',
+          detail: _describeRangeDiff(
+            flashBytes,
+            expectedBytes,
+            MvavePresetLayout.irSamplesOffset,
+            MvavePresetLayout.irByteLength,
+          ),
+        ),
+      );
+    }
+
+    // Padding 1 (0x182C..0x1BFF, 980 B).
+    if (_rangesEqual(
+      flashBytes,
+      expectedBytes,
+      MvavePresetLayout.padding1Offset,
+      MvavePresetLayout.padding1Length,
+    )) {
+      passedRegions.add('padding_1');
+    } else {
+      mismatches.add(
+        MvaveVerificationMismatch(
+          region: 'padding_1',
+          detail: _describeRangeDiff(
+            flashBytes,
+            expectedBytes,
+            MvavePresetLayout.padding1Offset,
+            MvavePresetLayout.padding1Length,
+          ),
+        ),
+      );
+    }
+
+    // 40-byte EQ block (0x1C00..0x1C27).
+    if (_rangesEqual(
+      flashBytes,
+      expectedBytes,
+      MvavePresetLayout.eqOffset,
+      MvavePresetLayout.eqLength,
+    )) {
+      passedRegions.add('eq_block');
+    } else {
+      mismatches.add(
+        MvaveVerificationMismatch(
+          region: 'eq_block',
+          detail: _describeRangeDiff(
+            flashBytes,
+            expectedBytes,
+            MvavePresetLayout.eqOffset,
+            MvavePresetLayout.eqLength,
+          ),
+        ),
+      );
+    }
+
+    // Padding 2 (0x1C28..0x1FFF, 984 B).
+    if (_rangesEqual(
+      flashBytes,
+      expectedBytes,
+      MvavePresetLayout.padding2Offset,
+      MvavePresetLayout.padding2Length,
+    )) {
+      passedRegions.add('padding_2');
+    } else {
+      mismatches.add(
+        MvaveVerificationMismatch(
+          region: 'padding_2',
+          detail: _describeRangeDiff(
+            flashBytes,
+            expectedBytes,
+            MvavePresetLayout.padding2Offset,
+            MvavePresetLayout.padding2Length,
+          ),
+        ),
+      );
+    }
+
+    // 544-byte name table entry check.
+    final names = parseMvaveNameTable(await _readNameTableRawUnlocked());
+    final expectedName = expected.name.isEmpty ? null : expected.name;
+    if (names[wireSlot] == expectedName) {
+      passedRegions.add('name_table');
+    } else {
+      mismatches.add(
+        MvaveVerificationMismatch(
+          region: 'name_table',
+          detail: 'expected "${expectedName ?? ''}", got "${names[wireSlot] ?? ''}"',
+        ),
+      );
+    }
+
+    final parsedPreset = (hasPatch && hasCab)
+        ? MvavePresetBlock.parse(flashBytes, validateMagic: true)
+        : null;
+
+    return MvaveVerificationResult(
+      wireSlot: wireSlot,
+      passedRegions: List<String>.unmodifiable(passedRegions),
+      mismatches: List<MvaveVerificationMismatch>.unmodifiable(mismatches),
+      readbackRawBytes: flashBytes,
+      readbackPreset: parsedPreset,
+    );
   }
 
   Future<Uint8List> _readSingleUnlocked({
@@ -899,6 +1611,7 @@ class MvaveIrBoxClient {
     required int regionType,
     required int baseAddress,
     required Uint8List data,
+    void Function(int sentChunkCount)? onChunkSent,
   }) async {
     int count = 0;
     for (final chunk in iterMvaveWriteChunks(
@@ -924,6 +1637,7 @@ class MvaveIrBoxClient {
         );
       }
       count++;
+      onChunkSent?.call(count);
     }
     return count;
   }
@@ -999,5 +1713,55 @@ bool _bytesEqual(Uint8List a, Uint8List b) {
     }
   }
   return true;
+}
+
+bool _rangesEqual(Uint8List a, Uint8List b, int offset, int length) {
+  for (int i = 0; i < length; i++) {
+    if (a[offset + i] != b[offset + i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool _matchesSlice(Uint8List data, int offset, List<int> expected) {
+  if (offset + expected.length > data.length) {
+    return false;
+  }
+  for (int i = 0; i < expected.length; i++) {
+    if (data[offset + i] != expected[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+String _describeRangeDiff(
+  Uint8List actual,
+  Uint8List expected,
+  int offset,
+  int length,
+) {
+  int count = 0;
+  int firstOffset = -1;
+  for (int i = 0; i < length; i++) {
+    if (actual[offset + i] != expected[offset + i]) {
+      if (firstOffset < 0) {
+        firstOffset = offset + i;
+      }
+      count++;
+    }
+  }
+  final hex = '0x${firstOffset.toRadixString(16).toUpperCase().padLeft(4, '0')}';
+  return '$count byte(s) differ (first offset $hex)';
+}
+
+String _hexByte(int value) =>
+    (value & 0xFF).toRadixString(16).toUpperCase().padLeft(2, '0');
+
+int _countWriteChunks(int length) {
+  if (length <= 0) return 0;
+  return (length + MvaveAddress.writeChunkSize - 1) ~/
+      MvaveAddress.writeChunkSize;
 }
 

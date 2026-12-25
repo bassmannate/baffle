@@ -266,6 +266,50 @@ class MvaveBackupVerificationResult {
   final MvaveBackupReceipt? receipt;
 }
 
+/// Hydrated single verified slot loaded from a 32-slot local backup.
+class LoadedMvaveBackupSlot {
+  const LoadedMvaveBackupSlot({
+    required this.wireSlot,
+    required this.backupDirectoryPath,
+    required this.backupCreatedAt,
+    required this.fileName,
+    required this.crc32,
+    required this.preset,
+    required this.receipt,
+    this.deviceName,
+  });
+
+  /// 0-based protocol wire slot index (`0..31`).
+  final int wireSlot;
+
+  /// Full path to the backup directory containing `manifest.json` and `slot_XX.bin`.
+  final String backupDirectoryPath;
+
+  /// UTC timestamp recorded when the backup was created.
+  final DateTime backupCreatedAt;
+
+  /// Backup filename (`slot_00.bin`..`slot_31.bin`).
+  final String fileName;
+
+  /// Verified IEEE 802.3 CRC32 hex checksum of the 8,192-byte slot block.
+  final String crc32;
+
+  /// Parsed 8,192-byte preset block.
+  final MvavePresetBlock preset;
+
+  /// Verified full 32-slot backup receipt proving directory integrity.
+  final MvaveBackupReceipt receipt;
+
+  /// Device name recorded in `manifest.json`, if present.
+  final String? deviceName;
+
+  /// 1-based pedal display number (`1..32`).
+  int get displaySlot => wireSlot + 1;
+
+  /// Two-digit zero-padded display label (`01`..`32`).
+  String get displayLabel => formatDisplaySlot(wireSlot);
+}
+
 /// Hydrated 32-slot backup read from disk after passing verification.
 class LoadedMvaveBackup {
   const LoadedMvaveBackup({
@@ -656,6 +700,94 @@ class MvaveBackupService {
       manifest: result.manifest!,
       receipt: result.receipt!,
       slotBlocks: List<Uint8List>.unmodifiable(blocks),
+    );
+  }
+
+  /// Verifies the full 32-slot backup directory and loads a single verified
+  /// `slot_XX.bin` block (checking exact 8,192-byte length, `patch`/`CAB\0`
+  /// magic when [validatePresetMagic] is true, and CRC32 against `manifest.json`).
+  Future<LoadedMvaveBackupSlot> readVerifiedSlot(
+    Directory backupDirectory,
+    int wireSlot, {
+    bool validatePresetMagic = true,
+  }) async {
+    validateWireSlotIndex(wireSlot);
+    final result = await verifyBackup(
+      backupDirectory,
+      validatePresetMagic: validatePresetMagic,
+    );
+    if (!result.isValid || result.manifest == null || result.receipt == null) {
+      throw MvaveBackupException(
+        'Backup at "${backupDirectory.path}" is incomplete or corrupted: '
+        '${result.issues.join('; ')}',
+      );
+    }
+
+    final expectedFileName = slotFileName(wireSlot);
+    final entry = result.manifest!.slots.cast<MvaveBackupSlotEntry?>().firstWhere(
+          (s) => s != null && s.wireIndex == wireSlot,
+          orElse: () => null,
+        );
+    if (entry == null) {
+      throw MvaveBackupException(
+        'Backup manifest at "${backupDirectory.path}" is missing entry for '
+        '$expectedFileName.',
+      );
+    }
+    if (entry.fileName != expectedFileName) {
+      throw MvaveBackupException(
+        'Unexpected manifest filename "${entry.fileName}" for slot $wireSlot '
+        '(expected "$expectedFileName").',
+      );
+    }
+
+    final slotFile = File(
+      PlatformPaths.joinPath(backupDirectory.path, expectedFileName),
+    );
+    if (!await slotFile.exists()) {
+      throw MvaveBackupException(
+        'Missing backup slot file "$expectedFileName" in '
+        '"${backupDirectory.path}".',
+      );
+    }
+
+    final bytes = await slotFile.readAsBytes();
+    if (bytes.length != MvavePresetLayout.presetLength) {
+      throw MvaveBackupException(
+        '$expectedFileName has ${bytes.length} bytes '
+        '(expected ${MvavePresetLayout.presetLength}).',
+      );
+    }
+
+    final MvavePresetBlock preset;
+    try {
+      preset = MvavePresetBlock.parse(
+        bytes,
+        validateMagic: validatePresetMagic,
+      );
+    } catch (e) {
+      throw MvaveBackupException(
+        '$expectedFileName failed preset header validation: $e',
+      );
+    }
+
+    final actualCrc = computeCrc32Hex(bytes);
+    if (actualCrc != entry.crc32) {
+      throw MvaveBackupException(
+        '$expectedFileName CRC32 mismatch '
+        '(expected ${entry.crc32}, got $actualCrc).',
+      );
+    }
+
+    return LoadedMvaveBackupSlot(
+      wireSlot: wireSlot,
+      backupDirectoryPath: backupDirectory.path,
+      backupCreatedAt: result.manifest!.createdAt,
+      fileName: expectedFileName,
+      crc32: actualCrc,
+      preset: preset,
+      receipt: result.receipt!,
+      deviceName: result.manifest!.deviceName,
     );
   }
 

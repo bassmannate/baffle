@@ -86,8 +86,8 @@ void main() {
       expect(mvave.supportsBakedToneShaping, isTrue);
       expect(mvave.hardwareCompanionToneControls, isTrue);
       expect(mvave.isHardwareVerified, isFalse);
-      expect(mvave.uiStatusBadge, 'USB-MIDI Read & Backup');
-      expect(mvave.verificationNote, contains('5C-2A'));
+      expect(mvave.uiStatusBadge, 'USB-MIDI · Read, Backup & Safe Write');
+      expect(mvave.verificationNote, contains('5C-2B'));
       expect(mvave.comingSoon, isFalse);
     });
   });

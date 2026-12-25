@@ -195,6 +195,73 @@ void main() {
       expect(latest, isNotNull);
       expect(latest!.backupDirectoryPath, newer.path);
     });
+
+    test('readVerifiedSlot loads exact 8,192 B factory slot (0xFF) and rejects missing/tampered/bad-magic backups', () async {
+      final blocks = _makeValid32SlotBlocks();
+      final backupDir = Directory('${tempDir.path}/single_slot_ok');
+      await service.writeBackup(
+        slotBlocks: blocks,
+        deviceName: 'IR-BOX_010',
+        activeSlotIndex: 0,
+        targetDirectory: backupDir,
+      );
+
+      final loaded = await service.readVerifiedSlot(backupDir, 6);
+      expect(loaded.wireSlot, 6);
+      expect(loaded.displaySlot, 7);
+      expect(loaded.displayLabel, '07');
+      expect(loaded.fileName, 'slot_06.bin');
+      expect(loaded.deviceName, 'IR-BOX_010');
+      expect(loaded.preset.cabOnRaw, 0xFF);
+      expect(loaded.preset.rawBytes, blocks[6]);
+      expect(loaded.crc32, computeCrc32Hex(blocks[6]));
+
+      // Missing slot file rejected.
+      final missingDir = Directory('${tempDir.path}/single_missing');
+      await service.writeBackup(slotBlocks: blocks, targetDirectory: missingDir);
+      await File('${missingDir.path}/slot_06.bin').delete();
+      await expectLater(
+        () => service.readVerifiedSlot(missingDir, 6),
+        throwsA(isA<MvaveBackupException>()),
+      );
+
+      // Wrong length rejected.
+      final shortDir = Directory('${tempDir.path}/single_short');
+      await service.writeBackup(slotBlocks: blocks, targetDirectory: shortDir);
+      await File('${shortDir.path}/slot_06.bin').writeAsBytes(Uint8List(4096));
+      await expectLater(
+        () => service.readVerifiedSlot(shortDir, 6),
+        throwsA(isA<MvaveBackupException>()),
+      );
+
+      // Tampered byte (CRC32 mismatch) rejected.
+      final tamperedDir = Directory('${tempDir.path}/single_tampered');
+      await service.writeBackup(slotBlocks: blocks, targetDirectory: tamperedDir);
+      final slotFile = File('${tamperedDir.path}/slot_06.bin');
+      final tampered = await slotFile.readAsBytes();
+      tampered[44] ^= 0x80;
+      await slotFile.writeAsBytes(tampered, flush: true);
+      await expectLater(
+        () => service.readVerifiedSlot(tamperedDir, 6),
+        throwsA(isA<MvaveBackupException>()),
+      );
+
+      // Bad magic rejected even if manifest CRC matches.
+      final badMagicBlocks = List<Uint8List>.from(blocks);
+      final bad = Uint8List.fromList(blocks[6]);
+      bad[MvavePresetLayout.patchMagicOffset] = 0x58; // 'X'
+      badMagicBlocks[6] = bad;
+      final badMagicDir = Directory('${tempDir.path}/single_bad_magic');
+      await service.writeBackup(
+        slotBlocks: badMagicBlocks,
+        targetDirectory: badMagicDir,
+        validatePresetMagic: false,
+      );
+      await expectLater(
+        () => service.readVerifiedSlot(badMagicDir, 6, validatePresetMagic: true),
+        throwsA(isA<MvaveBackupException>()),
+      );
+    });
   });
 }
 

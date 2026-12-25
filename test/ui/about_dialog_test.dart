@@ -120,7 +120,7 @@ void main() {
     expect(
       find.descendant(
         of: dialog,
-        matching: find.text('USB-MIDI Read & Backup'),
+        matching: find.text('USB-MIDI · Read, Backup & Safe Write'),
       ),
       findsOneWidget,
     );

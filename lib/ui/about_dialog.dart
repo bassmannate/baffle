@@ -310,9 +310,8 @@ class _AboutDiagnosticsDialogState extends State<AboutDiagnosticsDialog> {
                               badge: DeviceProfile.mvaveIrBox.uiStatusBadge,
                               badgeColor: const Color(0xFFFBBF24),
                               details:
-                                  '32 slots (01–32), 44.1 kHz / 24-bit Mono, '
-                                  '2,048 samples over USB-MIDI SysEx; read, inspect, slot-switch & '
-                                  '32-slot backup active (5C-2A), upload/save unlocks in 5C-2B.',
+                                  '32 slots (01–32), 44.1 kHz / 24-bit Mono, 2,048 samples '
+                                  '(USB-MIDI SysEx); read, backup, safe write & restore (5C-2B).',
                             ),
                           ],
                         ),

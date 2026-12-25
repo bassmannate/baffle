@@ -17,7 +17,8 @@ class DspControlBar extends StatefulWidget {
     required this.onOptionsChanged,
     required this.onFadeOutEnabledChanged,
     required this.onFadeOutSamplesChanged,
-    required this.onBatchImport,
+    this.onBatchImport,
+    this.showImportActions = true,
     this.isDesktop = true,
     this.onImportFolder,
     this.targetSampleRate,
@@ -30,7 +31,8 @@ class DspControlBar extends StatefulWidget {
   final ValueChanged<IrProcessingOptions> onOptionsChanged;
   final ValueChanged<bool> onFadeOutEnabledChanged;
   final ValueChanged<int> onFadeOutSamplesChanged;
-  final VoidCallback onBatchImport;
+  final VoidCallback? onBatchImport;
+  final bool showImportActions;
   final bool isDesktop;
   final VoidCallback? onImportFolder;
   final int? targetSampleRate;
@@ -451,48 +453,49 @@ class _DspControlBarState extends State<DspControlBar> {
 
               // WAV import action buttons (desktop: Add WAVs... & Import Folder...;
               // Android: Batch Import WAVs via SAF)
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: <Widget>[
-                      FilledButton.tonalIcon(
-                        key: const ValueKey<String>('batch_import_button'),
-                        onPressed: widget.isBusy ? null : widget.onBatchImport,
-                        icon: const Icon(Icons.playlist_add, size: 18),
-                        label: Text(
-                          widget.isDesktop ? 'Add WAVs...' : 'Batch Import WAVs',
-                        ),
-                      ),
-                      if (widget.isDesktop && widget.onImportFolder != null)
-                        OutlinedButton.icon(
-                          key: const ValueKey<String>('import_folder_button'),
-                          onPressed:
-                              widget.isBusy ? null : widget.onImportFolder,
-                          icon: const Icon(
-                            Icons.drive_folder_upload_outlined,
-                            size: 18,
+              if (widget.showImportActions && widget.onBatchImport != null)
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        FilledButton.tonalIcon(
+                          key: const ValueKey<String>('batch_import_button'),
+                          onPressed: widget.isBusy ? null : widget.onBatchImport,
+                          icon: const Icon(Icons.playlist_add, size: 18),
+                          label: Text(
+                            widget.isDesktop ? 'Add WAVs...' : 'Batch Import WAVs',
                           ),
-                          label: const Text('Import Folder...'),
                         ),
-                    ],
-                  ),
-                  if (widget.isDesktop) ...<Widget>[
-                    const SizedBox(height: 4),
-                    Text(
-                      'Tip: Drop .wav files or folders anywhere on this window',
-                      key: const ValueKey<String>('desktop_drop_hint'),
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
-                      ),
+                        if (widget.isDesktop && widget.onImportFolder != null)
+                          OutlinedButton.icon(
+                            key: const ValueKey<String>('import_folder_button'),
+                            onPressed:
+                                widget.isBusy ? null : widget.onImportFolder,
+                            icon: const Icon(
+                              Icons.drive_folder_upload_outlined,
+                              size: 18,
+                            ),
+                            label: const Text('Import Folder...'),
+                          ),
+                      ],
                     ),
+                    if (widget.isDesktop) ...<Widget>[
+                      const SizedBox(height: 4),
+                      Text(
+                        'Tip: Drop .wav files or folders anywhere on this window',
+                        key: const ValueKey<String>('desktop_drop_hint'),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
+                        ),
+                      ),
+                    ],
                   ],
-                ],
-              ),
+                ),
             ],
           ),
           if (_tonePanelExpanded) ...<Widget>[

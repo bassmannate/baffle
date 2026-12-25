@@ -115,28 +115,33 @@ Referenced from MIT-licensed [mvave-irbox-tools](https://github.com/marco-jardim
 
 ### 5D. Live Linux Mint 5C-2A Hardware Verification Checklist (Read & Backup Gate)
 
-> **Safety Gate**: Milestone 5C-2A exposes **read, inspect, slot-switch, and 32-slot backup only**. IR upload/save unlocks in **5C-2B** only after confirming a verified real-hardware 32-slot backup below. *(Windows WinMM and Android `MidiManager` runtime verification are pending GitHub Actions CI builds and physical hardware tests.)*
+> **Verified Live on Linux Mint (2026-12-25)**: 32/32 slots backed up cleanly to `~/.local/share/baffle/mvave_backups/20261225_192138` (`262,144` bytes total, `Bad headers: []`, `Unique IR payloads: 32/32`, `readChunkSize = 128` B reliable). Display slots `07` (`Marshall 1960B 3`), `25` (`MesaRectifierV30`), and `30` (`TP5 421 BASS`) confirmed live to carry `cab_on = 0xFF`. *(Windows WinMM and Android `MidiManager` runtime verification remain pending GitHub Actions CI builds and physical hardware tests.)*
 
-- [ ] **Port Detection**: Close CubeSuite / any DAW or MIDI monitor, plug in the M-Vave IR Box over USB, launch Baffle (`./build/linux/x64/debug/bundle/baffle`), switch profile dropdown to **M-Vave IR Box**, and confirm `SINCO MIDI 1 (hw:X,0,0)` is listed and auto-selected with ★. *(Optional check: open the port in another tool first and confirm Baffle displays the inline `portBusy` message mentioning CubeSuite/DAW.)*
-- [ ] **Connect & Identify**: Click **Connect** and confirm:
-  - Device summary card displays `IR-BOX_010` and the live active slot (`Active: Slot XX`).
-  - Safety banner reads *"Read & backup active — IR upload/save unlocks in 5C-2B after backup verification."*
-  - No upload or save-to-flash buttons are present.
-- [ ] **Single 544-Byte Name Table Read**: Confirm all 32 preset rows (`01`–`32`) populate cleanly from the single 544-byte read and the active row is highlighted.
-- [ ] **Slot Waveform & Metadata Inspect (Read-Only)**: Tap several slots (including a factory slot if `cab_on = 0xFF` is present) and confirm:
-  - `IrWaveformPreview` renders the waveform and `2,048 smp · 46.4 ms · ... dBFS`.
-  - Read-only metadata shows `Volume (0x2B)` (`0–127`), `cab_on (0x11)` (`On (1)` / `Off (0)` / `Factory (0xFF)`), and `eq_on (0x12)`.
-- [ ] **Active-Slot Switch (`selectSlot`)**: Select a different slot and click **Activate Slot**. Confirm the pedal hardware switches live to that slot and the `Active: Slot XX` badge updates without writing flash.
-- [ ] **Full 32-Slot Backup & Integrity Check**: Click **Back Up All 32 Slots**, observe live progress (`Slot x / 32`), and confirm completion shows the green **`32 slots · CRC32 verified`** badge plus elapsed time and destination path (`~/.local/share/baffle/mvave_backups/<YYYYMMDD_HHMMSS>` or `$XDG_DATA_HOME/baffle/mvave_backups/...`). Verify on disk:
-  - Exactly 32 files `slot_00.bin`–`slot_31.bin`, each **8,192 bytes**.
-  - Valid `manifest.json` (`"slotCount": 32`, `"slotByteLength": 8192`, IEEE 802.3 CRC32 entries).
-  - Disconnect & reconnect Baffle and confirm the verified receipt badge is automatically re-detected from disk.
+- [x] **Port Detection**: `SINCO MIDI 1 (hw:X,0,0)` detected and auto-selected cleanly on Linux Mint.
+- [x] **Connect & Identify**: Connected as `IR-BOX_010` with live active slot readback.
+- [x] **Single 544-Byte Name Table Read**: All 32 preset names (`01`–`32`) read cleanly.
+- [x] **Slot Waveform & Metadata Inspect (Read-Only)**: Verified `cab_on = 0xFF` on display slots `07` (`Marshall 1960B 3`), `25` (`MesaRectifierV30`), and `30` (`TP5 421 BASS`).
+- [x] **Full 32-Slot Backup & Integrity Check**: Verified `32/32` unique IR payloads, `262,144` bytes total, `Bad headers: []`, `manifest.json` CRC32 entries intact at `~/.local/share/baffle/mvave_backups/20261225_192138`.
 
-### 5E. Pending Cross-Platform M-Vave Smoke Tests
+### 5E. Cautious Single-Slot Live Linux Mint 5C-2B Smoke Test (Write, Verify & Restore)
+
+> **Safety Rule**: Test **one single slot only** (recommended: display slot `32`). Never skip the dry-run confirmation dialog, and keep the verified 32-slot backup intact.
+
+- [ ] **Confirm Verified Backup Active**: Launch Baffle (`./build/linux/x64/debug/bundle/baffle`), switch to **M-Vave IR Box**, connect to `IR-BOX_010`, and confirm the green **`32 slots · CRC32 verified`** badge is displayed automatically and **Load WAV...** / **Restore Slot from Backup...** are enabled.
+- [ ] **Stage a Single WAV on Slot `32` (No Auto-Write)**: Select display slot **`32`**, click **Load WAV...** (or drag-and-drop one `.wav` file onto the window), and confirm:
+  - `Staged (not yet written)` badge and **Discard Staged** appear.
+  - `Shaped / Raw` toggle inside `IrWaveformPreview` switches cleanly, and expanding **Tone Shaping** updates the curve (`BiquadCurveView`) and waveform live.
+  - Nothing has been written to the pedal yet.
+- [ ] **Dry-Run Confirmation Dialog (Cancel First)**: Optionally edit the slot name (1–16 printable ASCII chars), click **Write to Slot**, inspect the dry-run diff (`target slot`, backup timestamp/path, name diff, resample summary, peak dBFS, Tone Shaping status, preserved `volume`/`cab_on`/`eq_on`/`EQ`/padding, and exact operation steps), click **Cancel**, and confirm slot `32` on the pedal is untouched.
+- [ ] **Write & Raw-Flash Read-Back Verify**: Click **Write to Slot** again and choose **Write & Verify**. Observe step progress (`Selecting slot...` → `Writing RAM (x/y chunks)...` → `Refreshing...` → `Saving...` → `Verifying flash...`) and confirm the green **`Verified on flash`** banner appears and slot `32`'s name and waveform update from the read-back.
+- [ ] **Power-Cycle Persistence Check**: Disconnect USB, power-cycle the M-Vave IR Box, reconnect in Baffle, and confirm slot `32` retained the new name, IR waveform, and preserved metadata (`volume`, `cab_on`, `eq_on`).
+- [ ] **Single-Slot Restore from Verified Backup**: With slot `32` selected, click **Restore Slot from Backup...**, verify the confirmation diff shows the original slot name/CRC32/`volume`/`cab_on`/`eq_on`, confirm **Restore & Verify**, and verify the green **`Verified on flash`** banner reports exact byte-for-byte restoration of the original factory slot `32`.
+- [ ] *(Optional Read-Only Check)* Inspect display slots `07`, `25`, and `30` to confirm `cab_on = Factory (0xFF)` remained untouched.
+
+### 5F. Pending Cross-Platform M-Vave Smoke Tests
 
 - [ ] **Windows WinMM Port Name & Runtime** *(pending CI build & Windows hardware)*: Confirm Windows MIDI port name (`USB-Midi` vs `SINCO`), port hint matching, SysEx read/inspect, slot-switch, and 32-slot backup on Windows hardware.
 - [ ] **Android `MidiManager` USB-OTG** *(pending CI build & Android hardware)*: Confirm USB-MIDI enumeration, async `openDevice`, SysEx reassembly, unplug handling, and 32-slot backup over USB-OTG on Android.
-- [ ] **Live Write / Refresh / Save Verification** *(Milestone 5C-2B)*: Confirm RAM working-copy write (173-byte chunks), Refresh (`0xA0000000`), Save (`0xF0000000 + slot`), and untouched padding/flag preservation after power-cycle.
 
 ---
 

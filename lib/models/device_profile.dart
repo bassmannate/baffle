@@ -148,9 +148,9 @@ class DeviceProfile {
   /// M-Vave IR Box profile with confirmed USB-MIDI protocol metadata (32 slots,
   /// 44.1 kHz / 24-bit mono / 2,048 samples, 8,192-byte preset blocks).
   ///
-  /// Milestone 5C-2A enables native USB-MIDI read, slot inspection, active-slot
-  /// switching, and verified 32-slot local backups; IR upload/save remains
-  /// gated behind Milestone 5C-2B after real-hardware backup verification.
+  /// Milestone 5C-2B unlocks backup-gated single-slot IR writing with mandatory
+  /// raw-flash read-back verification and single-slot Restore from verified
+  /// local backup.
   static const DeviceProfile mvaveIrBox = DeviceProfile(
     id: 'mvave_ir_box',
     name: 'M-Vave IR Box',
@@ -168,14 +168,14 @@ class DeviceProfile {
     supportsBakedToneShaping: true,
     hardwareCompanionToneControls: true,
     isHardwareVerified: false,
-    uiStatusBadge: 'USB-MIDI Read & Backup',
+    uiStatusBadge: 'USB-MIDI · Read, Backup & Safe Write',
     verificationNote:
-        'USB-MIDI read, slot inspection, active-slot switching, and verified '
-        '32-slot backup active (5C-2A); IR upload/save unlocks in 5C-2B after '
-        'backup verification.',
+        'USB-MIDI read, verified 32-slot backup (verified live on Linux Mint), '
+        'backup-gated single-slot IR write with raw-flash read-back verification, '
+        'and single-slot Restore active (5C-2B).',
     comingSoon: false,
     description:
-        '32 slots (01–32) · 44.1 kHz / 24-bit Mono / 2,048 smp · USB-MIDI Read & Backup',
+        '32 slots (01–32) · 44.1 kHz / 24-bit Mono / 2,048 smp · USB-MIDI · Read, Backup & Safe Write',
   );
 
   /// All registered hardware profiles in UI display order.

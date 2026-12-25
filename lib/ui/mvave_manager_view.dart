@@ -1,18 +1,29 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../dsp/ir_processor.dart';
+import '../dsp/resampler.dart';
+import '../dsp/wav_codec.dart';
 import '../dsp/waveform_preview.dart';
 import '../midi/method_channel_mvave_transport.dart';
 import '../midi/midi_transport.dart';
 import '../midi/mvave_client.dart';
 import '../midi/mvave_preset_codec.dart';
 import '../midi/mvave_protocol.dart';
+import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
+import '../services/desktop_picker_service.dart';
 import '../services/diagnostic_logger.dart';
+import '../services/file_drop_service.dart';
 import '../services/mvave_backup_service.dart';
 import '../services/platform_paths.dart';
+import '../services/saf_bridge.dart';
+import 'mvave_confirm_dialogs.dart';
+import 'widgets/dsp_control_bar.dart';
 import 'widgets/ir_waveform_preview.dart';
 
 /// Factory producing a [MvaveMidiTransport] instance (overridable in tests).
@@ -26,12 +37,32 @@ typedef MvaveClientFactory = MvaveIrBoxClient Function({
   required int readChunkSize,
 });
 
-/// M-Vave IR Box manager workspace exposed in **read, inspect, slot-switch,
-/// and 32-slot backup mode** (Milestone 5C-2A safety gate).
-///
-/// Intentionally does NOT expose or call `stageIrInWorkingCopy`, `refresh`,
-/// `saveActiveSlot`, or `uploadIrAndSave`; flash-mutating upload/save controls
-/// remain locked until Milestone 5C-2B after verified hardware backup testing.
+/// Cached local WAV staged for writing into the currently inspected M-Vave slot.
+class _StagedMvaveIr {
+  const _StagedMvaveIr({
+    required this.sourceFilePath,
+    required this.sourceFileName,
+    required this.sourceAudio,
+    required this.resampledSamples,
+    required this.wasResampled,
+    required this.rawPreview,
+    required this.shapedSamples,
+    required this.shapedPreview,
+  });
+
+  final String sourceFilePath;
+  final String sourceFileName;
+  final WavAudio sourceAudio;
+  final Float64List resampledSamples;
+  final bool wasResampled;
+  final WaveformPreviewData rawPreview;
+  final Float64List shapedSamples;
+  final WaveformPreviewData shapedPreview;
+}
+
+/// M-Vave IR Box manager workspace with backup-gated single-slot IR writing,
+/// mandatory raw-flash read-back verification, and single-slot Restore from
+/// verified local backup (Milestone 5C-2B).
 class MvaveManagerView extends StatefulWidget {
   const MvaveManagerView({
     super.key,
@@ -41,6 +72,11 @@ class MvaveManagerView extends StatefulWidget {
     this.backupBaseDirectoryOverride,
     this.logger,
     this.midiSupportedOverride,
+    this.desktopPicker,
+    this.safBridge,
+    this.fileDropService,
+    this.wavPickerOverride,
+    this.isAndroidOverride,
   });
 
   final MvaveTransportFactory? transportFactory;
@@ -49,17 +85,31 @@ class MvaveManagerView extends StatefulWidget {
   final Directory? backupBaseDirectoryOverride;
   final DiagnosticLogger? logger;
   final bool? midiSupportedOverride;
+  final DesktopPickerService? desktopPicker;
+  final SafBridge? safBridge;
+  final FileDropService? fileDropService;
+  final Future<String?> Function()? wavPickerOverride;
+  final bool? isAndroidOverride;
 
   @override
   State<MvaveManagerView> createState() => _MvaveManagerViewState();
 }
 
 class _MvaveManagerViewState extends State<MvaveManagerView> {
+  static const WavDecoder _wavDecoder = WavDecoder();
+  static const WindowedSincResampler _resampler = WindowedSincResampler();
+
   late final DiagnosticLogger _logger;
   late final MvaveBackupService _backupService;
   late final MvaveMidiTransport _transport;
   late final MvaveIrBoxClient _client;
+  late final DesktopPickerService _desktopPicker;
+  late final SafBridge _safBridge;
+  late final IrProcessor _previewProcessor;
+  late final TextEditingController _slotNameController;
+
   StreamSubscription<String>? _disconnectSub;
+  StreamSubscription<List<String>>? _fileDropSub;
 
   bool _isSupported = true;
   bool _isRefreshingPorts = false;
@@ -69,6 +119,9 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   bool _isInspectingSlot = false;
   bool _isBackingUp = false;
   bool _cancelBackupRequested = false;
+  bool _isStagingWav = false;
+  bool _isWritingSlot = false;
+  bool _isRestoringSlot = false;
 
   List<MidiPortInfo> _ports = const <MidiPortInfo>[];
   MidiPortInfo? _selectedPort;
@@ -85,6 +138,23 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   String? _inspectError;
   int _inspectToken = 0;
 
+  // Tone shaping & staged WAV state (never auto-written on import).
+  IrProcessingOptions _dspOptions = const IrProcessingOptions(
+    targetSampleRate: MvavePresetLayout.irSampleRate,
+    targetLengthSamples: MvavePresetLayout.irSampleCount,
+  );
+  bool _fadeOutEnabled = true;
+  int _fadeOutSamples = 48;
+  _StagedMvaveIr? _stagedIr;
+  WaveformDisplayMode _waveformDisplayMode = WaveformDisplayMode.shaped;
+  String? _slotNameError;
+  bool _enableCabOptIn = false;
+
+  // Progress & post-write verification state.
+  MvaveWriteProgress? _writeProgress;
+  String? _verifiedFlashMessage;
+  MvaveVerificationResult? _lastMismatch;
+
   int _backupCompletedSlots = 0;
   int _backupTotalSlots = MvavePresetLayout.slotCount;
   String? _backupBaseDirPath;
@@ -94,8 +164,19 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   String? _statusMessage;
   String? _errorMessage;
 
+  bool get _isAndroid => widget.isAndroidOverride ?? Platform.isAndroid;
+
+  bool get _hasVerifiedBackup =>
+      _verifiedReceipt != null && _verifiedReceipt!.isValid;
+
   bool get _isBusy =>
-      _isConnecting || _isSwitchingSlot || _isBackingUp || _isRefreshingPorts;
+      _isConnecting ||
+      _isSwitchingSlot ||
+      _isBackingUp ||
+      _isRefreshingPorts ||
+      _isStagingWav ||
+      _isWritingSlot ||
+      _isRestoringSlot;
 
   @override
   void initState() {
@@ -106,10 +187,15 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
           baseDirectoryOverride: widget.backupBaseDirectoryOverride,
           logger: _logger,
         );
+    _desktopPicker = widget.desktopPicker ?? DesktopPickerService(logger: _logger);
+    _safBridge = widget.safBridge ?? const MethodChannelSafBridge();
+    _previewProcessor = IrProcessor(logger: DiagnosticLogger(capacity: 1));
+    _slotNameController = TextEditingController();
     _transport = widget.transportFactory?.call() ??
         MethodChannelMvaveTransport(logger: _logger);
 
-    final chunkSize = _transport is MethodChannelMvaveTransport
+    final isRealTransport = _transport is MethodChannelMvaveTransport;
+    final chunkSize = isRealTransport
         ? _transport.readChunkSize
         : MethodChannelMvaveTransport.defaultReadChunkSize;
 
@@ -124,10 +210,19 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
           backupService: _backupService,
           logger: _logger,
           readChunkSize: chunkSize,
+          selectSettleDelay: isRealTransport
+              ? const Duration(milliseconds: 200)
+              : Duration.zero,
+          saveSettleDelay: isRealTransport
+              ? const Duration(milliseconds: 500)
+              : Duration.zero,
         );
 
     if (_transport is MethodChannelMvaveTransport) {
       _disconnectSub = _transport.onDisconnected.listen(_onUnexpectedDisconnect);
+    }
+    if (widget.fileDropService != null) {
+      _fileDropSub = widget.fileDropService!.listen(_handleDroppedPaths);
     }
 
     unawaited(_initialize());
@@ -137,6 +232,9 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   void dispose() {
     _disconnectSub?.cancel();
     _disconnectSub = null;
+    _fileDropSub?.cancel();
+    _fileDropSub = null;
+    _slotNameController.dispose();
     if (_transport is MethodChannelMvaveTransport) {
       unawaited(_transport.dispose());
     } else if (_transport.isOpen) {
@@ -162,6 +260,38 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     }
   }
 
+  IrProcessingOptions _effectiveDspOptions() {
+    return _dspOptions.copyWith(
+      targetSampleRate: DeviceProfile.mvaveIrBox.sampleRate,
+      targetLengthSamples: DeviceProfile.mvaveIrBox.sampleLength,
+      fadeOutSamples: _fadeOutEnabled ? _fadeOutSamples : 0,
+    );
+  }
+
+  String? _validateSlotName(String value) {
+    if (value.isEmpty) {
+      return 'Slot name must be 1–${MvavePresetLayout.nameMaxChars} printable ASCII characters.';
+    }
+    if (value.length > MvavePresetLayout.nameMaxChars) {
+      return 'Slot name must be at most ${MvavePresetLayout.nameMaxChars} characters (${value.length}/${MvavePresetLayout.nameMaxChars}).';
+    }
+    for (int i = 0; i < value.length; i++) {
+      final code = value.codeUnitAt(i);
+      if (code < 0x20 || code > 0x7E) {
+        return 'Printable ASCII (0x20–0x7E) only — unsupported character at position ${i + 1}.';
+      }
+    }
+    return null;
+  }
+
+  void _syncSlotNameController(String name) {
+    _slotNameController.value = TextEditingValue(
+      text: name,
+      selection: TextSelection.collapsed(offset: name.length),
+    );
+    _slotNameError = name.isEmpty ? _validateSlotName(name) : null;
+  }
+
   void _onUnexpectedDisconnect(String reason) {
     if (!mounted) return;
     _inspectToken++;
@@ -172,18 +302,26 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isSwitchingSlot = false;
       _isInspectingSlot = false;
       _isBackingUp = false;
+      _isStagingWav = false;
+      _isWritingSlot = false;
+      _isRestoringSlot = false;
       _cancelBackupRequested = false;
+      _writeProgress = null;
       _deviceInfo = null;
       _inspectedPreset = null;
       _inspectedWaveform = null;
+      _stagedIr = null;
+      _enableCabOptIn = false;
       _inspectError = null;
+      _verifiedFlashMessage = null;
+      _lastMismatch = null;
       _errorMessage = 'M-Vave IR Box disconnected: $reason';
       _statusMessage = null;
     });
   }
 
   Future<void> _refreshPorts() async {
-    if (_isRefreshingPorts || _isConnecting || _isBackingUp) {
+    if (_isRefreshingPorts || _isConnecting || _isBackingUp || _isWritingSlot || _isRestoringSlot) {
       return;
     }
     setState(() {
@@ -256,6 +394,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isConnecting = true;
       _errorMessage = null;
       _statusMessage = null;
+      _verifiedFlashMessage = null;
+      _lastMismatch = null;
       _lastBackupElapsed = null;
     });
 
@@ -268,6 +408,18 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         deviceName: info.name,
       );
 
+      MvaveBackupReceipt? registeredReceipt;
+      if (existingReceipt != null && existingReceipt.isValid) {
+        try {
+          registeredReceipt = await _client.registerVerifiedBackup(
+            Directory(existingReceipt.backupDirectoryPath),
+            backupService: _backupService,
+          );
+        } catch (_) {
+          registeredReceipt = null;
+        }
+      }
+
       if (!mounted) return;
       setState(() {
         _isConnected = true;
@@ -275,9 +427,11 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         _activeSlotIndex = active.wireIndex;
         _inspectedSlotIndex = active.wireIndex;
         _slotNames = names;
-        _verifiedReceipt = existingReceipt;
+        _verifiedReceipt = registeredReceipt;
         _inspectedPreset = null;
         _inspectedWaveform = null;
+        _stagedIr = null;
+        _enableCabOptIn = false;
         _inspectError = null;
         _statusMessage = 'Connected to ${info.name} on ${port.name}.';
       });
@@ -315,11 +469,19 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isSwitchingSlot = false;
       _isInspectingSlot = false;
       _isBackingUp = false;
+      _isStagingWav = false;
+      _isWritingSlot = false;
+      _isRestoringSlot = false;
       _cancelBackupRequested = false;
+      _writeProgress = null;
       _deviceInfo = null;
       _inspectedPreset = null;
       _inspectedWaveform = null;
+      _stagedIr = null;
+      _enableCabOptIn = false;
       _inspectError = null;
+      _verifiedFlashMessage = null;
+      _lastMismatch = null;
       _statusMessage = 'Disconnected from M-Vave IR Box.';
     });
   }
@@ -333,7 +495,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   }
 
   Future<void> _inspectSlot(int wireSlot) async {
-    if (!_isConnected || _isBackingUp) {
+    if (!_isConnected || _isBackingUp || _isWritingSlot || _isRestoringSlot) {
       return;
     }
     final token = ++_inspectToken;
@@ -342,6 +504,11 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isInspectingSlot = true;
       _inspectError = null;
       _errorMessage = null;
+      _stagedIr = null;
+      _enableCabOptIn = false;
+      _waveformDisplayMode = WaveformDisplayMode.shaped;
+      _verifiedFlashMessage = null;
+      _lastMismatch = null;
     });
 
     try {
@@ -357,6 +524,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         _inspectedPreset = block;
         _inspectedWaveform = preview;
         _isInspectingSlot = false;
+        _syncSlotNameController(block.name);
       });
     } on MvaveMidiBridgeException catch (e) {
       if (!mounted || token != _inspectToken) return;
@@ -446,7 +614,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         _verifiedReceipt = receipt;
         _lastBackupElapsed = stopwatch.elapsed;
         _statusMessage =
-            'Verified 32-slot backup saved (${_formatElapsed(stopwatch.elapsed)}).';
+            'Verified 32-slot backup saved (${_formatElapsed(stopwatch.elapsed)}). '
+            'Single-slot write & restore unlocked.';
       });
     } on MvaveBackupCancelledException {
       stopwatch.stop();
@@ -479,12 +648,430 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     setState(() => _cancelBackupRequested = true);
   }
 
+  // -- Local WAV Staging & Tone Shaping ---------------------------------------
+
+  Future<void> _pickAndStageWav() async {
+    if (!_isConnected || !_hasVerifiedBackup || _isBusy || _inspectedPreset == null) {
+      return;
+    }
+
+    String? selectedPath;
+    try {
+      if (widget.wavPickerOverride != null) {
+        selectedPath = await widget.wavPickerOverride!();
+      } else if (_isAndroid) {
+        final picked = await _safBridge.pickAudioWavFiles(allowMultiple: false);
+        selectedPath = picked.isNotEmpty ? picked.first : null;
+      } else {
+        final picked = await _desktopPicker.pickWavFiles(
+          allowMultiple: false,
+          title: 'Select IR WAV for Slot ${formatDisplaySlot(_inspectedSlotIndex)}',
+        );
+        selectedPath = picked.isNotEmpty ? picked.first : null;
+      }
+    } on DesktopPickerException catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.message);
+      return;
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = 'Could not open WAV picker: $e');
+      return;
+    }
+
+    if (!mounted || selectedPath == null || selectedPath.trim().isEmpty) {
+      return;
+    }
+    await _stageWavPath(selectedPath.trim());
+  }
+
+  void _handleDroppedPaths(List<String> paths) {
+    if (!mounted || paths.isEmpty) {
+      return;
+    }
+    if (ModalRoute.of(context)?.isCurrent == false) {
+      return;
+    }
+    if (!_isConnected) {
+      setState(() => _statusMessage = 'Connect to an M-Vave IR Box before dropping a WAV file.');
+      return;
+    }
+    if (!_hasVerifiedBackup) {
+      setState(
+        () => _errorMessage =
+            'Create a verified 32-slot backup before staging or writing a WAV.',
+      );
+      return;
+    }
+    if (_isBusy || _inspectedPreset == null) {
+      return;
+    }
+    if (paths.length > 1) {
+      setState(
+        () => _errorMessage =
+            'Drop a single .wav file to stage into Slot '
+            '${formatDisplaySlot(_inspectedSlotIndex)} (received ${paths.length} items).',
+      );
+      return;
+    }
+
+    final target = paths.first.trim();
+    if (!target.toLowerCase().endsWith('.wav')) {
+      setState(
+        () => _errorMessage =
+            'Only .wav files can be staged into an M-Vave slot.',
+      );
+      return;
+    }
+    unawaited(_stageWavPath(target));
+  }
+
+  Future<void> _stageWavPath(String filePath) async {
+    if (!mounted) return;
+    setState(() {
+      _isStagingWav = true;
+      _errorMessage = null;
+      _verifiedFlashMessage = null;
+      _lastMismatch = null;
+    });
+
+    try {
+      final file = File(filePath);
+      if (!await file.exists()) {
+        throw const FileSystemException('Selected WAV file does not exist.');
+      }
+      final bytes = await file.readAsBytes();
+      final sourceAudio = _wavDecoder.decode(bytes);
+      final targetRate = DeviceProfile.mvaveIrBox.sampleRate;
+      final resampled = _resampler.resample(
+        sourceAudio.samples,
+        inputSampleRate: sourceAudio.sampleRate,
+        targetSampleRate: targetRate,
+      );
+      final wasResampled = sourceAudio.sampleRate != targetRate;
+      final rawPreview = WaveformPreview.build(
+        sourceAudio.samples,
+        sampleRate: sourceAudio.sampleRate,
+      );
+      final shapedSamples = _previewProcessor.shapeAndNormalizeSamples(
+        resampled,
+        options: _effectiveDspOptions(),
+      );
+      final shapedPreview = WaveformPreview.build(
+        shapedSamples,
+        sampleRate: targetRate,
+      );
+      final fileName = IrSlot.extractBaseName(filePath);
+
+      if (!mounted) return;
+      setState(() {
+        _stagedIr = _StagedMvaveIr(
+          sourceFilePath: filePath,
+          sourceFileName: fileName,
+          sourceAudio: sourceAudio,
+          resampledSamples: resampled,
+          wasResampled: wasResampled,
+          rawPreview: rawPreview,
+          shapedSamples: shapedSamples,
+          shapedPreview: shapedPreview,
+        );
+        _waveformDisplayMode = WaveformDisplayMode.shaped;
+        _statusMessage =
+            'Staged "$fileName" locally for Slot ${formatDisplaySlot(_inspectedSlotIndex)} '
+            '(not yet written to pedal).';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = 'Could not load WAV "$filePath": $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isStagingWav = false);
+      }
+    }
+  }
+
+  void _recomputeStagedShaping() {
+    final staged = _stagedIr;
+    if (staged == null) return;
+    try {
+      final shapedSamples = _previewProcessor.shapeAndNormalizeSamples(
+        staged.resampledSamples,
+        options: _effectiveDspOptions(),
+      );
+      final shapedPreview = WaveformPreview.build(
+        shapedSamples,
+        sampleRate: DeviceProfile.mvaveIrBox.sampleRate,
+      );
+      setState(() {
+        _stagedIr = _StagedMvaveIr(
+          sourceFilePath: staged.sourceFilePath,
+          sourceFileName: staged.sourceFileName,
+          sourceAudio: staged.sourceAudio,
+          resampledSamples: staged.resampledSamples,
+          wasResampled: staged.wasResampled,
+          rawPreview: staged.rawPreview,
+          shapedSamples: shapedSamples,
+          shapedPreview: shapedPreview,
+        );
+      });
+    } catch (_) {
+      // Retain previous valid preview on transient invalid options.
+    }
+  }
+
+  void _discardStaged() {
+    setState(() {
+      _stagedIr = null;
+      _waveformDisplayMode = WaveformDisplayMode.shaped;
+      _statusMessage = 'Discarded staged WAV.';
+    });
+  }
+
+  // -- Backup-Gated Single-Slot Write & Verify --------------------------------
+
+  Future<void> _confirmAndWriteSlot() async {
+    final block = _inspectedPreset;
+    final staged = _stagedIr;
+    final receipt = _verifiedReceipt;
+    if (!_isConnected ||
+        !_hasVerifiedBackup ||
+        _isBusy ||
+        block == null ||
+        staged == null ||
+        receipt == null) {
+      return;
+    }
+
+    final enteredName = _slotNameController.text;
+    final nameErr = _validateSlotName(enteredName);
+    if (nameErr != null) {
+      setState(() => _slotNameError = nameErr);
+      return;
+    }
+
+    final cabOnOverride =
+        (block.cabOnRaw == 0x00 && _enableCabOptIn) ? 1 : null;
+    final options = _effectiveDspOptions();
+    final targetSlot = _inspectedSlotIndex;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => MvaveWriteConfirmDialog(
+        wireSlot: targetSlot,
+        isAlreadyActive: targetSlot == _activeSlotIndex,
+        currentPreset: block,
+        targetName: enteredName,
+        cabOnRawOverride: cabOnOverride,
+        sourceFileName: staged.sourceFileName,
+        sourceSampleRate: staged.sourceAudio.sampleRate,
+        sourceBitDepth: staged.sourceAudio.originalBitDepth,
+        sourceChannels: staged.sourceAudio.originalChannels,
+        wasResampled: staged.wasResampled,
+        peakDbFsText: staged.shapedPreview.stats.formatPeakDbFs(),
+        options: options,
+        backupReceipt: receipt,
+      ),
+    );
+    if (!mounted || confirmed != true) {
+      return;
+    }
+
+    setState(() {
+      _isWritingSlot = true;
+      _writeProgress = null;
+      _errorMessage = null;
+      _statusMessage = null;
+      _verifiedFlashMessage = null;
+      _lastMismatch = null;
+    });
+
+    try {
+      final result = await _client.uploadIrAndSave(
+        wireSlot: targetSlot,
+        normalizedSamples: staged.shapedSamples,
+        // Pass null when unchanged to preserve raw 17-byte field verbatim.
+        name: enteredName == block.name ? null : enteredName,
+        cabOnRawOverride: cabOnOverride,
+        baselinePreset: block,
+        backupReceipt: receipt,
+        backupService: _backupService,
+        onProgress: (progress) {
+          if (!mounted) return;
+          setState(() => _writeProgress = progress);
+        },
+      );
+      if (!mounted) return;
+
+      final readbackBlock = result.verifiedPreset;
+      final readbackSamples = readbackBlock.extractIrSamplesNormalized();
+      final readbackWaveform = WaveformPreview.build(
+        readbackSamples,
+        sampleRate: MvavePresetLayout.irSampleRate,
+      );
+      final updatedNames = List<String?>.from(_slotNames);
+      updatedNames[targetSlot] =
+          readbackBlock.name.isEmpty ? null : readbackBlock.name;
+
+      setState(() {
+        _activeSlotIndex = targetSlot;
+        _slotNames = List<String?>.unmodifiable(updatedNames);
+        _inspectedPreset = readbackBlock;
+        _inspectedWaveform = readbackWaveform;
+        _syncSlotNameController(readbackBlock.name);
+        _enableCabOptIn = false;
+        if (result.isVerified) {
+          _stagedIr = null;
+          _waveformDisplayMode = WaveformDisplayMode.shaped;
+          _verifiedFlashMessage =
+              'Verified on flash: Slot ${formatDisplaySlot(targetSlot)} '
+              '("${readbackBlock.name}") · ${result.verification.passedRegions.length} '
+              'regions matched (${_formatElapsed(result.elapsed)}).';
+        } else {
+          _lastMismatch = result.verification;
+        }
+      });
+    } on MvaveBackupRequiredException catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.message);
+    } on MvaveMidiBridgeException catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.message);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = 'Failed to write Slot ${formatDisplaySlot(targetSlot)}: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isWritingSlot = false;
+          _writeProgress = null;
+        });
+      }
+    }
+  }
+
+  // -- Single-Slot Restore from Verified Backup -------------------------------
+
+  Future<void> _confirmAndRestoreSlot() async {
+    final block = _inspectedPreset;
+    final receipt = _verifiedReceipt;
+    if (!_isConnected || !_hasVerifiedBackup || _isBusy || block == null || receipt == null) {
+      return;
+    }
+
+    final targetSlot = _inspectedSlotIndex;
+    final LoadedMvaveBackupSlot backupSlot;
+    try {
+      backupSlot = await _backupService.readVerifiedSlot(
+        Directory(receipt.backupDirectoryPath),
+        targetSlot,
+        validatePresetMagic: true,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(
+        () => _errorMessage =
+            'Backup verification failed for Slot ${formatDisplaySlot(targetSlot)}: $e',
+      );
+      return;
+    }
+
+    if (!mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => MvaveRestoreConfirmDialog(
+        wireSlot: targetSlot,
+        isAlreadyActive: targetSlot == _activeSlotIndex,
+        currentPreset: block,
+        backupSlot: backupSlot,
+      ),
+    );
+    if (!mounted || confirmed != true) {
+      return;
+    }
+
+    setState(() {
+      _isRestoringSlot = true;
+      _writeProgress = null;
+      _errorMessage = null;
+      _statusMessage = null;
+      _verifiedFlashMessage = null;
+      _lastMismatch = null;
+    });
+
+    try {
+      final result = await _client.restoreSlotFromBackup(
+        wireSlot: targetSlot,
+        backupDirectory: Directory(receipt.backupDirectoryPath),
+        backupReceipt: receipt,
+        backupService: _backupService,
+        onProgress: (progress) {
+          if (!mounted) return;
+          setState(() => _writeProgress = progress);
+        },
+      );
+      if (!mounted) return;
+
+      final readbackBlock = result.verifiedPreset;
+      final readbackSamples = readbackBlock.extractIrSamplesNormalized();
+      final readbackWaveform = WaveformPreview.build(
+        readbackSamples,
+        sampleRate: MvavePresetLayout.irSampleRate,
+      );
+      final updatedNames = List<String?>.from(_slotNames);
+      updatedNames[targetSlot] =
+          readbackBlock.name.isEmpty ? null : readbackBlock.name;
+
+      setState(() {
+        _activeSlotIndex = targetSlot;
+        _slotNames = List<String?>.unmodifiable(updatedNames);
+        _inspectedPreset = readbackBlock;
+        _inspectedWaveform = readbackWaveform;
+        _syncSlotNameController(readbackBlock.name);
+        _stagedIr = null;
+        _enableCabOptIn = false;
+        _waveformDisplayMode = WaveformDisplayMode.shaped;
+        if (result.isVerified) {
+          _verifiedFlashMessage =
+              'Verified on flash: Restored Slot ${formatDisplaySlot(targetSlot)} '
+              '("${readbackBlock.name}", cab_on=0x${_hexByte(readbackBlock.cabOnRaw)}) '
+              'from backup (${_formatElapsed(result.elapsed)}).';
+        } else {
+          _lastMismatch = result.verification;
+        }
+      });
+    } on MvaveBackupRequiredException catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.message);
+    } on MvaveMidiBridgeException catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.message);
+    } catch (e) {
+      if (!mounted) return;
+      setState(
+        () => _errorMessage =
+            'Failed to restore Slot ${formatDisplaySlot(targetSlot)}: $e',
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isRestoringSlot = false;
+          _writeProgress = null;
+        });
+      }
+    }
+  }
+
+  static String _hexByte(int raw) =>
+      (raw & 0xFF).toRadixString(16).toUpperCase().padLeft(2, '0');
+
   static String _formatCabOnRaw(int raw) {
     return switch (raw) {
       1 => 'On (1)',
       0 => 'Off (0)',
       0xFF => 'Factory (0xFF)',
-      _ => 'Raw (0x${raw.toRadixString(16).toUpperCase().padLeft(2, '0')})',
+      _ => 'Raw (0x${_hexByte(raw)})',
     };
   }
 
@@ -492,7 +1079,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     return switch (raw) {
       1 => 'On (1)',
       0 => 'Off (0)',
-      _ => 'Raw (0x${raw.toRadixString(16).toUpperCase().padLeft(2, '0')})',
+      _ => 'Raw (0x${_hexByte(raw)})',
     };
   }
 
@@ -513,13 +1100,17 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
 
   IrSlot _buildInspectedIrSlot() {
     final block = _inspectedPreset;
-    final name = block != null && block.name.isNotEmpty
-        ? block.name
-        : _displayNameForSlot(_inspectedSlotIndex);
+    final name = _stagedIr != null
+        ? _stagedIr!.sourceFileName
+        : (block != null && block.name.isNotEmpty
+            ? block.name
+            : _displayNameForSlot(_inspectedSlotIndex));
     return IrSlot(
       slotNumber: _inspectedSlotIndex + 1,
       displayName: name,
-      status: _inspectError != null ? SlotStatus.corrupt : SlotStatus.onPedal,
+      status: _inspectError != null
+          ? SlotStatus.corrupt
+          : (_stagedIr != null ? SlotStatus.pendingConvert : SlotStatus.onPedal),
       errorMessage: _inspectError,
     );
   }
@@ -563,13 +1154,13 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                 )
               else
                 _buildNoticeCard(
-                  key: const ValueKey<String>('mvave_safety_gate_banner'),
+                  key: const ValueKey<String>('mvave_backup_gate_banner'),
                   icon: Icons.shield_outlined,
                   color: scheme.primary,
-                  title: '5C-2A Read & Backup Mode',
+                  title: 'Backup-Gated Safe Write Mode (5C-2B)',
                   detail:
-                      'Read & backup active — IR upload/save unlocks in 5C-2B '
-                      'after backup verification.',
+                      'Create a verified 32-slot backup before writing to this '
+                      'pedal. Every Save performs raw-flash read-back verification.',
                 ),
             ],
           );
@@ -578,6 +1169,27 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         final connectionBar = _buildConnectionBar(theme, scheme);
         final summaryCard = _buildDeviceSummaryCard(theme, scheme);
         final feedback = _buildFeedbackBanners(theme, scheme);
+        final dspBar = DspControlBar(
+          options: _dspOptions,
+          fadeOutEnabled: _fadeOutEnabled,
+          fadeOutSamples: _fadeOutSamples,
+          isBusy: _isBusy,
+          isDesktop: !_isAndroid,
+          showImportActions: false,
+          targetSampleRate: DeviceProfile.mvaveIrBox.sampleRate,
+          onOptionsChanged: (next) {
+            setState(() => _dspOptions = next);
+            _recomputeStagedShaping();
+          },
+          onFadeOutEnabledChanged: (enabled) {
+            setState(() => _fadeOutEnabled = enabled);
+            _recomputeStagedShaping();
+          },
+          onFadeOutSamplesChanged: (samples) {
+            setState(() => _fadeOutSamples = samples);
+            _recomputeStagedShaping();
+          },
+        );
 
         if (isWide) {
           return Column(
@@ -590,33 +1202,54 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                     connectionBar,
                     const SizedBox(height: 10),
                     feedback,
-                    summaryCard,
                   ],
                 ),
               ),
-              const SizedBox(height: 10),
               Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Expanded(
-                        child: _buildSlotListContainer(theme, scheme),
-                      ),
-                      const SizedBox(width: 14),
-                      SizedBox(
-                        width: 360,
-                        child: SingleChildScrollView(
-                          child: _buildInspectorPanel(
-                            theme,
-                            scheme,
-                            compact: false,
+                child: LayoutBuilder(
+                  builder: (context, bodyConstraints) {
+                    final workspaceHeight =
+                        math.max(440.0, bodyConstraints.maxHeight - 190.0);
+                    return CustomScrollView(
+                      slivers: <Widget>[
+                        SliverPadding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 0),
+                          sliver: SliverToBoxAdapter(child: summaryCard),
+                        ),
+                        const SliverToBoxAdapter(child: SizedBox(height: 8)),
+                        SliverToBoxAdapter(child: dspBar),
+                        const SliverToBoxAdapter(child: SizedBox(height: 10)),
+                        SliverFillRemaining(
+                          hasScrollBody: false,
+                          child: SizedBox(
+                            height: workspaceHeight,
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: <Widget>[
+                                  Expanded(
+                                    child: _buildSlotListContainer(theme, scheme),
+                                  ),
+                                  const SizedBox(width: 14),
+                                  SizedBox(
+                                    width: 390,
+                                    child: SingleChildScrollView(
+                                      child: _buildInspectorPanel(
+                                        theme,
+                                        scheme,
+                                        compact: false,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                    ],
-                  ),
+                      ],
+                    );
+                  },
                 ),
               ),
             ],
@@ -636,7 +1269,18 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                     const SizedBox(height: 10),
                     feedback,
                     summaryCard,
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 8),
+                  ],
+                ),
+              ),
+            ),
+            SliverToBoxAdapter(child: dspBar),
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
                     _buildInspectorPanel(theme, scheme, compact: true),
                     const SizedBox(height: 12),
                     Text(
@@ -775,9 +1419,70 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   }
 
   Widget _buildFeedbackBanners(ThemeData theme, ColorScheme scheme) {
+    final mismatch = _lastMismatch;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
+        if (_verifiedFlashMessage != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: _buildDismissableBanner(
+              key: const ValueKey<String>('mvave_verified_flash_banner'),
+              icon: Icons.verified_outlined,
+              color: const Color(0xFF4ADE80),
+              message: _verifiedFlashMessage!,
+              onDismiss: () => setState(() => _verifiedFlashMessage = null),
+            ),
+          ),
+        if (mismatch != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Container(
+              key: const ValueKey<String>('mvave_mismatch_banner'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: scheme.error.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: scheme.error.withValues(alpha: 0.65)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Icon(Icons.warning_amber_rounded, color: scheme.error, size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          mismatch.describeSummary(),
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.error,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'Dismiss',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => setState(() => _lastMismatch = null),
+                        icon: Icon(Icons.close, size: 16, color: scheme.error),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  OutlinedButton.icon(
+                    key: const ValueKey<String>('mvave_mismatch_restore_button'),
+                    onPressed: (_isBusy || !_hasVerifiedBackup)
+                        ? null
+                        : _confirmAndRestoreSlot,
+                    icon: const Icon(Icons.restore, size: 16),
+                    label: const Text('Restore from Backup'),
+                  ),
+                ],
+              ),
+            ),
+          ),
         if (_errorMessage != null)
           Padding(
             padding: const EdgeInsets.only(bottom: 10),
@@ -895,7 +1600,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     final deviceName = _deviceInfo?.name ?? 'M-Vave IR Box';
     final activeLabel = formatDisplaySlot(_activeSlotIndex);
     final receipt = _verifiedReceipt;
-    final progress = _backupTotalSlots > 0
+    final hasBackup = _hasVerifiedBackup;
+    final backupProgress = _backupTotalSlots > 0
         ? _backupCompletedSlots / _backupTotalSlots
         : 0.0;
 
@@ -952,7 +1658,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                       ),
                     ),
                   ),
-                  if (receipt != null && receipt.isValid)
+                  if (hasBackup)
                     Container(
                       key: const ValueKey<String>('mvave_backup_receipt_badge'),
                       padding: const EdgeInsets.symmetric(
@@ -974,7 +1680,9 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                           ),
                           const SizedBox(width: 4),
                           Text(
-                            '32 slots · CRC32 verified',
+                            _lastBackupElapsed != null
+                                ? '32 slots · CRC32 verified (${_formatElapsed(_lastBackupElapsed!)})'
+                                : '32 slots · CRC32 verified',
                             style: theme.textTheme.labelSmall?.copyWith(
                               color: const Color(0xFF4ADE80),
                               fontWeight: FontWeight.w700,
@@ -1016,29 +1724,41 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
           ),
           const SizedBox(height: 8),
           Container(
-            key: const ValueKey<String>('mvave_safety_gate_banner'),
+            key: const ValueKey<String>('mvave_backup_gate_banner'),
             width: double.infinity,
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
             decoration: BoxDecoration(
-              color: const Color(0x1FF59E0B),
+              color: hasBackup
+                  ? const Color(0x1F22C55E)
+                  : const Color(0x1FF59E0B),
               borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: const Color(0x66F59E0B)),
+              border: Border.all(
+                color: hasBackup
+                    ? const Color(0x6622C55E)
+                    : const Color(0x66F59E0B),
+              ),
             ),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                const Icon(
-                  Icons.shield_outlined,
+                Icon(
+                  hasBackup ? Icons.verified_user_outlined : Icons.shield_outlined,
                   size: 16,
-                  color: Color(0xFFFBBF24),
+                  color: hasBackup
+                      ? const Color(0xFF4ADE80)
+                      : const Color(0xFFFBBF24),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Read & backup active — IR upload/save unlocks in 5C-2B '
-                    'after backup verification.',
+                    hasBackup
+                        ? 'Verified backup active — single-slot IR write (with '
+                            'raw-flash verification) and single-slot Restore unlocked.'
+                        : 'Create a verified 32-slot backup before writing to this pedal.',
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: const Color(0xFFFDE68A),
+                      color: hasBackup
+                          ? const Color(0xFFBBF7D0)
+                          : const Color(0xFFFDE68A),
                     ),
                   ),
                 ),
@@ -1047,7 +1767,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
           ),
           if (_isBackingUp) ...<Widget>[
             const SizedBox(height: 10),
-            LinearProgressIndicator(value: progress, minHeight: 5),
+            LinearProgressIndicator(value: backupProgress, minHeight: 5),
             const SizedBox(height: 4),
             Text(
               'Slot $_backupCompletedSlots / $_backupTotalSlots '
@@ -1112,7 +1832,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                 ),
                 const Spacer(),
                 Text(
-                  'Tap to inspect (read-only)',
+                  'Tap to inspect',
                   style: theme.textTheme.labelSmall?.copyWith(
                     color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
                   ),
@@ -1151,7 +1871,9 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         child: InkWell(
           key: ValueKey<String>('mvave_slot_row_$index'),
           borderRadius: BorderRadius.circular(8),
-          onTap: _isBackingUp ? null : () => _inspectSlot(index),
+          onTap: (_isBackingUp || _isWritingSlot || _isRestoringSlot)
+              ? null
+              : () => _inspectSlot(index),
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(
@@ -1229,13 +1951,31 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     final slotLabel = formatDisplaySlot(_inspectedSlotIndex);
     final isAlreadyActive = _inspectedSlotIndex == _activeSlotIndex;
     final block = _inspectedPreset;
+    final staged = _stagedIr;
+    final hasBackup = _hasVerifiedBackup;
+    final writeProgress = _writeProgress;
+
+    final canLoadWav =
+        _isConnected && hasBackup && !_isBusy && block != null;
+    final canWrite =
+        canLoadWav && staged != null && _slotNameError == null;
+    final canRestore =
+        _isConnected && hasBackup && !_isBusy && block != null;
 
     final waveformWidget = IrWaveformPreview(
       slot: _buildInspectedIrSlot(),
-      shapedPreview: _inspectedWaveform,
-      isLoading: _isInspectingSlot,
+      shapedPreview: staged != null ? staged.shapedPreview : _inspectedWaveform,
+      rawPreview: staged?.rawPreview,
+      displayMode: _waveformDisplayMode,
+      onDisplayModeChanged: staged != null
+          ? (mode) => setState(() => _waveformDisplayMode = mode)
+          : null,
+      isLoading: _isInspectingSlot || _isStagingWav,
       unavailableReason: _inspectError,
-      sourceSummary: 'Raw flash · 44.1 kHz · 24-bit Mono · 2,048 smp',
+      toneShapingActive: !_dspOptions.toneShaping.isBypassed,
+      sourceSummary: staged != null
+          ? 'Staged: ${staged.sourceFileName} · 44.1 kHz · 24-bit Mono · 2,048 smp'
+          : 'Raw flash · 44.1 kHz · 24-bit Mono · 2,048 smp',
       compact: compact,
       isExpanded: true,
     );
@@ -1244,7 +1984,6 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        // Bound non-compact IrWaveformPreview height because it uses Flexible.
         if (compact)
           waveformWidget
         else
@@ -1253,6 +1992,37 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
             child: waveformWidget,
           ),
         const SizedBox(height: 10),
+        if (writeProgress != null) ...<Widget>[
+          Container(
+            key: const ValueKey<String>('mvave_write_progress_card'),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: scheme.primary.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: scheme.primary.withValues(alpha: 0.5)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  writeProgress.message,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.primary,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                LinearProgressIndicator(
+                  value: writeProgress.totalChunks > 0
+                      ? writeProgress.completedChunks / writeProgress.totalChunks
+                      : null,
+                  minHeight: 5,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
         Container(
           key: const ValueKey<String>('mvave_slot_metadata_card'),
           padding: const EdgeInsets.all(12),
@@ -1266,13 +2036,42 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              Text(
-                'SLOT $slotLabel METADATA (READ-ONLY)',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                  letterSpacing: 0.7,
-                  fontWeight: FontWeight.w700,
-                ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  Text(
+                    'SLOT $slotLabel INSPECTOR',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      letterSpacing: 0.7,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  if (staged != null)
+                    Container(
+                      key: const ValueKey<String>('mvave_staged_badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0x2638BDF8),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: const Color(0x8038BDF8)),
+                      ),
+                      child: Text(
+                        'Staged (not yet written)',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: const Color(0xFF38BDF8),
+                          fontWeight: FontWeight.w700,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ),
+                ],
               ),
               const SizedBox(height: 8),
               if (block != null) ...<Widget>[
@@ -1287,6 +2086,115 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                 _MetadataRow(
                   label: 'eq_on (0x12)',
                   value: _formatEqOnRaw(block.eqOnRaw),
+                ),
+                if (block.cabOnRaw == 0x00) ...<Widget>[
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0x1FF59E0B),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: const Color(0x66F59E0B)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          'Warning: cab_on is currently 0x00 (disabled).',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: const Color(0xFFFDE68A),
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Material(
+                          type: MaterialType.transparency,
+                          child: CheckboxListTile(
+                            key: const ValueKey<String>('mvave_enable_cab_opt_in'),
+                            value: _enableCabOptIn,
+                            onChanged: _isBusy
+                                ? null
+                                : (checked) => setState(
+                                      () => _enableCabOptIn = checked ?? false,
+                                    ),
+                            contentPadding: EdgeInsets.zero,
+                            dense: true,
+                            controlAffinity: ListTileControlAffinity.leading,
+                            title: Text(
+                              'Enable CAB (set cab_on = 1)',
+                              style: theme.textTheme.bodySmall,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                TextField(
+                  key: const ValueKey<String>('mvave_slot_name_field'),
+                  controller: _slotNameController,
+                  enabled: hasBackup && !_isBusy,
+                  decoration: InputDecoration(
+                    labelText: 'Slot Name (1–16 printable ASCII)',
+                    isDense: true,
+                    border: const OutlineInputBorder(),
+                    errorText: _slotNameError,
+                    errorMaxLines: 2,
+                    errorStyle: const TextStyle(fontSize: 11),
+                    counterText:
+                        '${_slotNameController.text.length}/${MvavePresetLayout.nameMaxChars}',
+                  ),
+                  onChanged: (val) => setState(() {
+                    _slotNameError = _validateSlotName(val);
+                  }),
+                ),
+                if (_slotNameError != null)
+                  SizedBox(
+                    height: 0,
+                    key: const ValueKey<String>('mvave_slot_name_error'),
+                  ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: <Widget>[
+                    OutlinedButton.icon(
+                      key: const ValueKey<String>('mvave_load_wav_button'),
+                      onPressed: canLoadWav ? _pickAndStageWav : null,
+                      icon: const Icon(Icons.audio_file_outlined, size: 17),
+                      label: const Text('Load WAV...'),
+                    ),
+                    if (staged != null)
+                      TextButton.icon(
+                        key: const ValueKey<String>('mvave_discard_staged_button'),
+                        onPressed: _isBusy ? null : _discardStaged,
+                        icon: const Icon(Icons.close, size: 16),
+                        label: const Text('Discard Staged'),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                FilledButton.icon(
+                  key: const ValueKey<String>('mvave_write_slot_button'),
+                  onPressed: canWrite ? _confirmAndWriteSlot : null,
+                  icon: const Icon(Icons.upload_file_outlined, size: 18),
+                  label: Text(
+                    _isWritingSlot ? 'Writing & Verifying...' : 'Write to Slot',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  key: const ValueKey<String>('mvave_restore_slot_button'),
+                  onPressed: canRestore ? _confirmAndRestoreSlot : null,
+                  icon: const Icon(Icons.restore, size: 17),
+                  label: Text(
+                    _isRestoringSlot
+                        ? 'Restoring & Verifying...'
+                        : 'Restore Slot from Backup...',
+                  ),
                 ),
               ] else if (_isInspectingSlot)
                 Text(
@@ -1308,7 +2216,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
               Tooltip(
                 message:
                     'Switches the live pedal slot without modifying saved flash.',
-                child: FilledButton.icon(
+                child: FilledButton.tonalIcon(
                   key: const ValueKey<String>('mvave_activate_slot_button'),
                   onPressed: (_isBusy || isAlreadyActive)
                       ? null
@@ -1379,4 +2287,3 @@ class _MetadataRow extends StatelessWidget {
     );
   }
 }
-

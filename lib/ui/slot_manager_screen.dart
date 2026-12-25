@@ -1700,6 +1700,18 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                     backupBaseDirectoryOverride:
                         widget.mvaveBackupBaseDirectoryOverride,
                     logger: _logger,
+                    desktopPicker: _driveService.desktopPicker,
+                    safBridge: _driveService.safBridge,
+                    fileDropService: _fileDropService,
+                    isAndroidOverride: _isAndroid,
+                    wavPickerOverride: () async {
+                      final files = await _driveService.pickWavFiles(
+                        allowMultiple: false,
+                        title: 'Select IR WAV for M-Vave Slot',
+                        useAndroidSaf: _isAndroid,
+                      );
+                      return files.isNotEmpty ? files.first : null;
+                    },
                   ),
                 ),
               ],

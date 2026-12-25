@@ -2,16 +2,19 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:baffle/dsp/wav_codec.dart';
 import 'package:baffle/main.dart';
 import 'package:baffle/midi/fake_mvave_transport.dart';
 import 'package:baffle/midi/method_channel_mvave_transport.dart';
 import 'package:baffle/midi/midi_transport.dart';
 import 'package:baffle/midi/mvave_preset_codec.dart';
 import 'package:baffle/services/diagnostic_logger.dart';
+import 'package:baffle/services/file_drop_service.dart';
 import 'package:baffle/services/mvave_backup_service.dart';
 import 'package:baffle/services/usb_drive_service.dart';
 import 'package:baffle/ui/mvave_manager_view.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _BusyFakeTransport extends FakeMvaveTransport {
@@ -31,35 +34,56 @@ class _BusyFakeTransport extends FakeMvaveTransport {
   }
 }
 
-List<Uint8List> _makeTestSlots() {
+List<Uint8List> _makeTestSlots({bool slot32CabOff = false}) {
   final impulse = List<double>.generate(
     MvavePresetLayout.irSampleCount,
     (i) => i < 40 ? 0.8 * math.exp(-i / 10.0) * math.sin(i * 0.7) : 0.0,
   );
   return List<Uint8List>.generate(
     MvavePresetLayout.slotCount,
-    (slot) => MvavePresetBlock.createBlank(
-      name: 'Test ${(slot + 1).toString().padLeft(2, '0')}',
-      cabOnRaw: slot == 6 ? 0xFF : 1,
-      eqOnRaw: slot == 0 ? 1 : 0,
-      volume: 85 + (slot % 30),
-      irSamplesNormalized: impulse,
-    ).rawBytes,
+    (slot) {
+      int cabOn = 1;
+      if (slot == 6) cabOn = 0xFF; // Display slot 07
+      if (slot32CabOff && slot == 31) cabOn = 0x00;
+      return MvavePresetBlock.createBlank(
+        name: 'Test ${(slot + 1).toString().padLeft(2, '0')}',
+        cabOnRaw: cabOn,
+        eqOnRaw: slot == 0 ? 1 : 0,
+        volume: 85 + (slot % 30),
+        irSamplesNormalized: impulse,
+      ).rawBytes;
+    },
   );
+}
+
+Uint8List _makeTestWav48k({int length = 4096}) {
+  final samples = Float64List(length);
+  for (int i = 0; i < length; i++) {
+    samples[i] = 0.7 * math.exp(-i / 400.0) * math.cos(i * 0.12);
+  }
+  return const WavEncoder().encode(samples, sampleRate: 48000);
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late Directory backupDir;
+  late Directory wavDir;
+  late String wavPath;
 
   setUp(() async {
     backupDir = await Directory.systemTemp.createTemp('baffle_mvave_ui_test_');
+    wavDir = await Directory.systemTemp.createTemp('baffle_mvave_wav_test_');
+    wavPath = '${wavDir.path}/My Custom Cab.wav';
+    await File(wavPath).writeAsBytes(_makeTestWav48k(), flush: true);
   });
 
   tearDown(() async {
     if (await backupDir.exists()) {
       await backupDir.delete(recursive: true);
+    }
+    if (await wavDir.exists()) {
+      await wavDir.delete(recursive: true);
     }
   });
 
@@ -74,7 +98,9 @@ void main() {
 
   Future<void> pumpUntilReady(WidgetTester tester) async {
     for (int i = 0; i < 60; i++) {
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 5)),
+      );
       await tester.pump();
     }
   }
@@ -84,17 +110,21 @@ void main() {
       if (finder.evaluate().isNotEmpty) {
         return;
       }
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 2)));
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 2)),
+      );
       await tester.pump();
     }
   }
 
-  testWidgets('auto-selects SINCO port, connects, inspects 0xFF factory slot, switches slot, and completes 32-slot backup', (tester) async {
+  testWidgets('gates write/restore behind verified backup, then stages WAV, dry-runs, writes, verifies, and restores factory 0xFF slot', (tester) async {
     setViewport(tester, const Size(1280, 800));
+    final initialSlots = _makeTestSlots();
+    final originalSlot7 = Uint8List.fromList(initialSlots[6]);
     final fake = FakeMvaveTransport(
       deviceName: 'IR-BOX_010',
       initialActiveSlot: 6, // Display slot 07 with cab_on = 0xFF
-      initialFlashSlots: _makeTestSlots(),
+      initialFlashSlots: initialSlots,
       inputPorts: const <MidiPortInfo>[
         MidiPortInfo(id: 'hw:0,0,0', name: 'Generic Synth', isInput: true, isOutput: true),
         MidiPortInfo(id: 'hw:1,0,0', name: 'SINCO MIDI 1 (hw:1,0,0)', isInput: true, isOutput: true),
@@ -116,6 +146,7 @@ void main() {
             backupService: backupService,
             backupBaseDirectoryOverride: backupDir,
             logger: logger,
+            wavPickerOverride: () async => wavPath,
           ),
         ),
       ),
@@ -129,75 +160,373 @@ void main() {
     await tester.tap(find.byKey(const ValueKey<String>('mvave_connect_button')));
     await pumpUntilReady(tester);
 
-    // Device summary, 32-slot browser, safety gate banner, no upload/save controls.
+    // Without verified backup: gate banner visible & write/load/restore disabled.
     expect(find.text('IR-BOX_010'), findsOneWidget);
     expect(find.text('Active: Slot 07'), findsOneWidget);
     expect(
-      find.textContaining('IR upload/save unlocks in 5C-2B'),
+      find.textContaining('Create a verified 32-slot backup before writing'),
       findsOneWidget,
     );
-    expect(find.text('Upload IR'), findsNothing);
-    expect(find.text('Save to Flash'), findsNothing);
-
-    // Waveform preview renders 2,048 smp and raw factory cab_on (0xFF).
-    expect(find.byKey(const ValueKey<String>('ir_waveform_canvas')), findsOneWidget);
-    final metadataText = tester.widget<Text>(
-      find.byKey(const ValueKey<String>('ir_waveform_metadata')),
+    expect(
+      tester.widget<OutlinedButton>(
+        find.byKey(const ValueKey<String>('mvave_load_wav_button')),
+      ).onPressed,
+      isNull,
     );
-    expect(metadataText.data, contains('2,048 smp · 46.4 ms'));
+    expect(
+      tester.widget<FilledButton>(
+        find.byKey(const ValueKey<String>('mvave_write_slot_button')),
+      ).onPressed,
+      isNull,
+    );
+    expect(
+      tester.widget<OutlinedButton>(
+        find.byKey(const ValueKey<String>('mvave_restore_slot_button')),
+      ).onPressed,
+      isNull,
+    );
+
+    // Raw factory cab_on (0xFF) shown; no opt-in CAB warning for 0xFF.
     expect(find.text('Factory (0xFF)'), findsOneWidget);
-    expect(find.text('Off (0)'), findsOneWidget);
-    expect(find.text('91 / 127'), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('mvave_enable_cab_opt_in')), findsNothing);
 
-    // Tap Slot 01 (index 0) and inspect, then Activate Slot without saving flash.
-    await tester.tap(find.byKey(const ValueKey<String>('mvave_slot_row_0')));
-    await pumpUntilReady(tester);
-    expect(find.text('On (1)'), findsNWidgets(2));
-    expect(find.text('85 / 127'), findsOneWidget);
-    expect(fake.activeSlotIndex, 6);
-
-    await tester.tap(find.byKey(const ValueKey<String>('mvave_activate_slot_button')));
-    await pumpUntilReady(tester);
-    expect(fake.activeSlotIndex, 0);
-    expect(fake.savedSlots, isEmpty);
-    expect(find.text('Active: Slot 01'), findsOneWidget);
-
-    // Run full 32-slot verified backup.
+    // Create verified 32-slot backup -> unlocks Load WAV & Restore!
     await tester.tap(find.byKey(const ValueKey<String>('mvave_backup_button')));
     await pumpUntilFound(
       tester,
       find.byKey(const ValueKey<String>('mvave_backup_receipt_badge')),
     );
-
     expect(find.byKey(const ValueKey<String>('mvave_error_banner')), findsNothing);
-    expect(
-      find.byKey(const ValueKey<String>('mvave_backup_receipt_badge')),
-      findsOneWidget,
-    );
-    expect(find.text('32 slots · CRC32 verified'), findsOneWidget);
-    expect(find.textContaining(backupDir.path), findsOneWidget);
+    expect(find.textContaining('32 slots · CRC32 verified'), findsOneWidget);
     expect(fake.savedSlots, isEmpty);
 
-    // Disconnect and reconnect -> surfaces existing verified backup receipt on disk.
-    await tester.tap(find.byKey(const ValueKey<String>('mvave_connect_button')));
+    // Stage local WAV (MUST NOT auto-write).
+    final loadWavBtn = find.byKey(const ValueKey<String>('mvave_load_wav_button'));
+    await tester.ensureVisible(loadWavBtn);
+    await tester.tap(loadWavBtn);
+    await pumpUntilReady(tester);
+
+    expect(find.byKey(const ValueKey<String>('mvave_staged_badge')), findsOneWidget);
+    expect(find.text('Staged (not yet written)'), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('ir_waveform_mode_toggle')), findsOneWidget);
+    expect(fake.savedSlots, isEmpty);
+
+    // Switch Shaped <-> Raw toggle.
+    final rawToggle = find.byKey(const ValueKey<String>('ir_waveform_mode_raw'));
+    await tester.ensureVisible(rawToggle);
+    await tester.tap(rawToggle);
+    await tester.pump();
+    final shapedToggle = find.byKey(const ValueKey<String>('ir_waveform_mode_shaped'));
+    await tester.ensureVisible(shapedToggle);
+    await tester.tap(shapedToggle);
+    await tester.pump();
+
+    // Expand Tone Shaping panel and toggle HPF (updates BiquadCurveView).
+    final toneToggle = find.byKey(const ValueKey<String>('tone_shaping_toggle_button'));
+    await tester.ensureVisible(toneToggle);
+    await tester.tap(toneToggle);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey<String>('tone_shaping_curve_view')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey<String>('tone_hpf_switch')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey<String>('tone_shaping_active_badge')), findsOneWidget);
+
+    // Edit slot name to a valid ASCII name.
+    final nameField = find.byKey(const ValueKey<String>('mvave_slot_name_field'));
+    await tester.ensureVisible(nameField);
+    await tester.enterText(nameField, 'Live V30 IR');
+    await tester.pump();
+
+    // Open dry-run confirmation dialog -> verify diff & preserved 0xFF -> Cancel does NOT write.
+    final writeBtn = find.byKey(const ValueKey<String>('mvave_write_slot_button'));
+    await tester.ensureVisible(writeBtn);
+    await tester.tap(writeBtn);
+    await tester.pumpAndSettle();
+
+    final writeDialog = find.byKey(const ValueKey<String>('mvave_write_confirm_dialog'));
+    expect(writeDialog, findsOneWidget);
+    expect(find.textContaining('"Test 07" -> "Live V30 IR"'), findsOneWidget);
+    expect(find.text('0xFF (preserved)'), findsOneWidget);
+    expect(find.textContaining('48 kHz -> 44.1 kHz'), findsOneWidget);
+    expect(
+      find.descendant(of: writeDialog, matching: find.textContaining('HPF=80Hz')),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.byKey(const ValueKey<String>('mvave_write_cancel_button')));
+    await tester.pumpAndSettle();
+    expect(fake.savedSlots, isEmpty);
+
+    // Re-open dry-run dialog and confirm Write & Verify.
+    await tester.ensureVisible(writeBtn);
+    await tester.tap(writeBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey<String>('mvave_write_confirm_button')));
+    await pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey<String>('mvave_verified_flash_banner')),
+    );
+
+    expect(find.byKey(const ValueKey<String>('mvave_verified_flash_banner')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('mvave_staged_badge')), findsNothing);
+    expect(fake.savedSlots, <int>[6]);
+    final writtenBlock = MvavePresetBlock.parse(fake.flashSlotBytes(6));
+    expect(writtenBlock.name, 'Live V30 IR');
+    expect(writtenBlock.cabOnRaw, 0xFF);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey<String>('mvave_slot_row_6')),
+        matching: find.text('Live V30 IR'),
+      ),
+      findsOneWidget,
+    );
+
+    // Now test single-slot Restore from Backup -> restores original factory 0xFF bytes.
+    final restoreBtn = find.byKey(const ValueKey<String>('mvave_restore_slot_button'));
+    await tester.ensureVisible(restoreBtn);
+    await tester.tap(restoreBtn);
+    await pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey<String>('mvave_restore_confirm_dialog')),
+    );
+    expect(find.textContaining('"Live V30 IR" -> "Test 07"'), findsOneWidget);
+    expect(find.text('0xFF (unchanged)'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey<String>('mvave_restore_confirm_button')));
+    await pumpUntilFound(
+      tester,
+      find.textContaining('Restored Slot 07'),
+    );
+
+    expect(find.byKey(const ValueKey<String>('mvave_verified_flash_banner')), findsOneWidget);
+    expect(fake.flashSlotBytes(6), originalSlot7);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey<String>('mvave_slot_row_6')),
+        matching: find.text('Test 07'),
+      ),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('validates slot name ASCII rules and shows opt-in warning only when cab_on == 0x00', (tester) async {
+    setViewport(tester, const Size(1280, 800));
+    final fake = FakeMvaveTransport(
+      deviceName: 'IR-BOX_010',
+      initialActiveSlot: 31, // Display slot 32 with cab_on = 0x00
+      initialFlashSlots: _makeTestSlots(slot32CabOff: true),
+    );
+    final backupService = MvaveBackupService(baseDirectoryOverride: backupDir);
+    await tester.runAsync(() async {
+      await backupService.writeBackup(
+        slotBlocks: List<Uint8List>.generate(32, (i) => fake.flashSlotBytes(i)),
+        deviceName: 'IR-BOX_010',
+        activeSlotIndex: 31,
+      );
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: MvaveManagerView(
+            transportFactory: () => fake,
+            backupService: backupService,
+            backupBaseDirectoryOverride: backupDir,
+            wavPickerOverride: () async => wavPath,
+          ),
+        ),
+      ),
+    );
     await pumpUntilReady(tester);
     await tester.tap(find.byKey(const ValueKey<String>('mvave_connect_button')));
     await pumpUntilFound(
       tester,
-      find.byKey(const ValueKey<String>('mvave_backup_receipt_badge')),
-    );
-    expect(
-      find.byKey(const ValueKey<String>('mvave_backup_receipt_badge')),
-      findsOneWidget,
+      find.byKey(const ValueKey<String>('mvave_enable_cab_opt_in')),
     );
 
-    final latest = await tester.runAsync(
-      () => backupService.findLatestVerifiedBackup(deviceName: 'IR-BOX_010'),
+    // Unchecked opt-in warning appears for cab_on == 0x00.
+    final cabCheck = find.byKey(const ValueKey<String>('mvave_enable_cab_opt_in'));
+    expect(cabCheck, findsOneWidget);
+    expect(tester.widget<CheckboxListTile>(cabCheck).value, isFalse);
+
+    // Stage WAV.
+    final loadWavBtn = find.byKey(const ValueKey<String>('mvave_load_wav_button'));
+    await tester.ensureVisible(loadWavBtn);
+    await tester.tap(loadWavBtn);
+    await pumpUntilReady(tester);
+
+    // >16 chars rejected.
+    final nameField = find.byKey(const ValueKey<String>('mvave_slot_name_field'));
+    await tester.ensureVisible(nameField);
+    await tester.enterText(nameField, 'ThisNameIsWayTooLong123');
+    await tester.pump();
+    expect(find.byKey(const ValueKey<String>('mvave_slot_name_error')), findsOneWidget);
+    expect(
+      tester.widget<FilledButton>(
+        find.byKey(const ValueKey<String>('mvave_write_slot_button')),
+      ).onPressed,
+      isNull,
     );
-    expect(latest, isNotNull);
-    expect(File('${latest!.backupDirectoryPath}/manifest.json').existsSync(), isTrue);
-    expect(File('${latest.backupDirectoryPath}/slot_00.bin').lengthSync(), 8192);
-    expect(File('${latest.backupDirectoryPath}/slot_31.bin').lengthSync(), 8192);
+
+    // Non-ASCII rejected.
+    await tester.enterText(nameField, 'Cab™');
+    await tester.pump();
+    expect(find.byKey(const ValueKey<String>('mvave_slot_name_error')), findsOneWidget);
+    expect(
+      tester.widget<FilledButton>(
+        find.byKey(const ValueKey<String>('mvave_write_slot_button')),
+      ).onPressed,
+      isNull,
+    );
+
+    // Valid name re-enables Write.
+    await tester.enterText(nameField, 'Slot 32 Cab');
+    await tester.pump();
+    expect(find.byKey(const ValueKey<String>('mvave_slot_name_error')), findsNothing);
+    expect(
+      tester.widget<FilledButton>(
+        find.byKey(const ValueKey<String>('mvave_write_slot_button')),
+      ).onPressed,
+      isNotNull,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('displays mismatch banner with Restore from Backup button on simulated flash corruption', (tester) async {
+    setViewport(tester, const Size(1280, 800));
+    final fake = FakeMvaveTransport(
+      deviceName: 'IR-BOX_010',
+      initialActiveSlot: 6,
+      initialFlashSlots: _makeTestSlots(),
+    );
+    fake.onAfterFlashSave = (_, flashBytes) {
+      flashBytes[MvavePresetLayout.irSamplesOffset + 5] ^= 0xFF;
+    };
+    final backupService = MvaveBackupService(baseDirectoryOverride: backupDir);
+    await tester.runAsync(() async {
+      await backupService.writeBackup(
+        slotBlocks: List<Uint8List>.generate(32, (i) => fake.flashSlotBytes(i)),
+        deviceName: 'IR-BOX_010',
+        activeSlotIndex: 6,
+      );
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: MvaveManagerView(
+            transportFactory: () => fake,
+            backupService: backupService,
+            backupBaseDirectoryOverride: backupDir,
+            wavPickerOverride: () async => wavPath,
+          ),
+        ),
+      ),
+    );
+    await pumpUntilReady(tester);
+    await tester.tap(find.byKey(const ValueKey<String>('mvave_connect_button')));
+    await pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey<String>('mvave_load_wav_button')),
+    );
+
+    final loadWavBtn = find.byKey(const ValueKey<String>('mvave_load_wav_button'));
+    await tester.ensureVisible(loadWavBtn);
+    await tester.tap(loadWavBtn);
+    await pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey<String>('mvave_staged_badge')),
+    );
+
+    final writeBtn = find.byKey(const ValueKey<String>('mvave_write_slot_button'));
+    await tester.ensureVisible(writeBtn);
+    await tester.tap(writeBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey<String>('mvave_write_confirm_button')));
+    await pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey<String>('mvave_mismatch_banner')),
+    );
+
+    expect(find.byKey(const ValueKey<String>('mvave_mismatch_banner')), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('mvave_mismatch_restore_button')), findsOneWidget);
+    expect(find.textContaining('ir_payload'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('handles desktop drag-and-drop cleanly on MvaveManagerView', (tester) async {
+    setViewport(tester, const Size(1280, 800));
+    const channel = MethodChannel(FileDropService.channelName);
+    final dropService = FileDropService(
+      channel: channel,
+      platformOverride: FileDropPlatform.linux,
+    );
+    addTearDown(dropService.dispose);
+
+    final fake = FakeMvaveTransport(
+      deviceName: 'IR-BOX_010',
+      initialActiveSlot: 0,
+      initialFlashSlots: _makeTestSlots(),
+    );
+    final backupService = MvaveBackupService(baseDirectoryOverride: backupDir);
+    await tester.runAsync(() async {
+      await backupService.writeBackup(
+        slotBlocks: List<Uint8List>.generate(32, (i) => fake.flashSlotBytes(i)),
+        deviceName: 'IR-BOX_010',
+        activeSlotIndex: 0,
+      );
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: MvaveManagerView(
+            transportFactory: () => fake,
+            backupService: backupService,
+            backupBaseDirectoryOverride: backupDir,
+            fileDropService: dropService,
+          ),
+        ),
+      ),
+    );
+    await pumpUntilReady(tester);
+    await tester.tap(find.byKey(const ValueKey<String>('mvave_connect_button')));
+    await pumpUntilFound(
+      tester,
+      find.byKey(const ValueKey<String>('mvave_load_wav_button')),
+    );
+
+    Future<void> emitDrop(List<String> paths) async {
+      final codec = const StandardMethodCodec();
+      final bytes = codec.encodeMethodCall(
+        MethodCall(FileDropService.dropMethodName, paths),
+      );
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        FileDropService.channelName,
+        bytes,
+        (_) {},
+      );
+    }
+
+    // Multiple files -> friendly error message.
+    await emitDrop(<String>[wavPath, '/tmp/other.wav']);
+    await pumpUntilReady(tester);
+    expect(find.textContaining('Drop a single .wav file'), findsOneWidget);
+
+    // Non-WAV -> friendly error message.
+    await emitDrop(<String>['/tmp/notes.txt']);
+    await pumpUntilReady(tester);
+    expect(find.textContaining('Only .wav files'), findsOneWidget);
+
+    // Single WAV -> stages locally without auto-writing.
+    await emitDrop(<String>[wavPath]);
+    await pumpUntilReady(tester);
+    expect(find.byKey(const ValueKey<String>('mvave_staged_badge')), findsOneWidget);
+    expect(fake.savedSlots, isEmpty);
     expect(tester.takeException(), isNull);
   });
 

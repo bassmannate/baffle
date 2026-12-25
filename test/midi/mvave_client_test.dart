@@ -190,11 +190,34 @@ void main() {
       ir[1] = -0.25;
       ir[2047] = 0.125;
 
-      final savedBlock = await client.uploadIrAndSave(
+      final writeResult = await client.uploadIrAndSave(
         wireSlot: 6,
         normalizedSamples: ir,
         name: 'Custom Bass Cab',
       );
+
+      expect(writeResult.isVerified, isTrue);
+      expect(writeResult.verification.mismatches, isEmpty);
+      expect(
+        writeResult.verification.passedRegions,
+        containsAll(<String>[
+          'length',
+          'magic',
+          'name',
+          'cab_on',
+          'eq_on',
+          'cab_header_volume',
+          'ir_payload',
+          'padding_1',
+          'eq_block',
+          'padding_2',
+          'name_table',
+        ]),
+      );
+      expect(writeResult.ramChunksWritten, 37); // 1 header + 36 CAB+IR
+      expect(writeResult.appliedRefreshModes, <int>[MvaveRefreshMode.ir]);
+
+      final savedBlock = writeResult.writtenPreset;
 
       // Verify exact sequence of Refresh(1) and Save(6) occurred.
       expect(transport.appliedRefreshModes, <int>[MvaveRefreshMode.ir]);
@@ -219,6 +242,7 @@ void main() {
       // cab_on = 0xFF, eq_on = 0, volume = 100, 0xFF padding, and 40-byte EQ block.
       final flashBytes = transport.flashSlotBytes(6);
       expect(flashBytes, savedBlock.rawBytes);
+      expect(writeResult.verifiedPreset.rawBytes, flashBytes);
       final persisted = MvavePresetBlock.parse(flashBytes);
       expect(persisted.name, 'Custom Bass Cab');
       expect(persisted.cabOnRaw, 0xFF);
@@ -240,10 +264,129 @@ void main() {
         uploadLogs.any(
           (e) =>
               e.category == LogCategory.midi &&
-              e.message.contains('Uploaded 2,048-sample IR'),
+              e.message.contains('Uploaded IR and verified'),
         ),
         isTrue,
       );
+    });
+
+    test('uploadIrAndSave reports raw-flash read-back mismatches without swallowing errors', () async {
+      await client.createVerifiedBackup();
+      final ir = Float64List(MvavePresetLayout.irSampleCount)..[0] = 0.5;
+
+      // 1. Corrupted IR byte
+      transport.onAfterFlashSave = (_, flashBytes) {
+        flashBytes[MvavePresetLayout.irSamplesOffset + 10] ^= 0x55;
+      };
+      final irMismatch = await client.uploadIrAndSave(
+        wireSlot: 6,
+        normalizedSamples: ir,
+        name: 'BadIRTest',
+      );
+      expect(irMismatch.isVerified, isFalse);
+      expect(
+        irMismatch.verification.mismatches.map((m) => m.region),
+        contains('ir_payload'),
+      );
+      expect(
+        irMismatch.verification.mismatches
+            .firstWhere((m) => m.region == 'ir_payload')
+            .detail,
+        contains('0x0036'),
+      );
+
+      // 2. Unexpected cab_on change (0xFF -> 0x01)
+      transport.onAfterFlashSave = (_, flashBytes) {
+        flashBytes[MvavePresetLayout.cabOnOffset] = 0x01;
+      };
+      final cabMismatch = await client.uploadIrAndSave(
+        wireSlot: 6,
+        normalizedSamples: ir,
+      );
+      expect(cabMismatch.isVerified, isFalse);
+      expect(
+        cabMismatch.verification.mismatches.map((m) => m.region),
+        contains('cab_on'),
+      );
+
+      // 3. Name mismatch (affects both header name field and name table)
+      transport.onAfterFlashSave = (_, flashBytes) {
+        flashBytes[0] = 0x5A; // 'Z'
+      };
+      final nameMismatch = await client.uploadIrAndSave(
+        wireSlot: 6,
+        normalizedSamples: ir,
+        name: 'ExpectedName',
+      );
+      expect(nameMismatch.isVerified, isFalse);
+      expect(
+        nameMismatch.verification.mismatches.map((m) => m.region),
+        containsAll(<String>['name', 'name_table']),
+      );
+    });
+
+    test('restoreSlotFromBackup restores factory slot (0xFF), refreshes EQ only when changed, and refuses tampered backups', () async {
+      // Save original factory slot 6 (display 07, cab_on = 0xFF).
+      final originalSlot6 = Uint8List.fromList(transport.flashSlotBytes(6));
+      final receipt = await client.createVerifiedBackup();
+
+      // Overwrite slot 6 with a custom IR and name.
+      final newIr = Float64List(MvavePresetLayout.irSampleCount)..[0] = -0.75;
+      final wrote = await client.uploadIrAndSave(
+        wireSlot: 6,
+        normalizedSamples: newIr,
+        name: 'Overwritten',
+      );
+      expect(wrote.isVerified, isTrue);
+
+      final framesBeforeRestore = transport.sentFrames.length;
+      final restoreRes = await client.restoreSlotFromBackup(wireSlot: 6);
+      expect(restoreRes.isVerified, isTrue);
+      // EQ block did not change -> Refresh(1) only!
+      expect(restoreRes.appliedRefreshModes, <int>[MvaveRefreshMode.ir]);
+      expect(transport.flashSlotBytes(6), originalSlot6);
+      expect(
+        MvavePresetBlock.parse(transport.flashSlotBytes(6)).cabOnRaw,
+        0xFF,
+      );
+
+      // Ensure zero writes ever touched 0x70000000-0x7FFFFFFF.
+      final restoreWrites = transport.sentFrames.sublist(framesBeforeRestore).where(
+            (f) => f.rawFrame[2] == MvaveCommand.write,
+          );
+      for (final w in restoreWrites) {
+        final addr = _u32Le(w.rawFrame, 7);
+        expect(addr < MvaveAddress.rawFlashBase || addr > MvaveAddress.forbiddenFlashWriteEnd, isTrue);
+      }
+
+      // Now mutate EQ block in slot 6 working copy + flash -> restore must send Refresh(1) & Refresh(2).
+      await client.selectSlot(6);
+      final modifiedEq = MvavePresetBlock.parse(transport.flashSlotBytes(6)).eqBytes;
+      modifiedEq[0] = 1; // enable HPF band
+      await client.writeWorkingCopyRange(MvavePresetLayout.eqOffset, modifiedEq);
+      await client.saveActiveSlot(6);
+      expect(transport.flashSlotBytes(6), isNot(equals(originalSlot6)));
+
+      final eqRestoreRes = await client.restoreSlotFromBackup(wireSlot: 6);
+      expect(eqRestoreRes.isVerified, isTrue);
+      expect(
+        eqRestoreRes.appliedRefreshModes,
+        <int>[MvaveRefreshMode.ir, MvaveRefreshMode.eq],
+      );
+      expect(transport.flashSlotBytes(6), originalSlot6);
+
+      // Tamper backup on disk -> restore refused with zero writes/saves.
+      final slot6File = File('${receipt.backupDirectoryPath}/slot_06.bin');
+      final tampered = await slot6File.readAsBytes();
+      tampered[120] ^= 0x01;
+      await slot6File.writeAsBytes(tampered, flush: true);
+
+      final savesBeforeRefused = transport.savedSlots.length;
+      await expectLater(
+        () => client.restoreSlotFromBackup(wireSlot: 6),
+        throwsA(isA<MvaveBackupRequiredException>()),
+      );
+      expect(transport.savedSlots.length, savesBeforeRefused);
     });
 
     test('refuses Save if previously verified backup on disk is tampered before Save', () async {

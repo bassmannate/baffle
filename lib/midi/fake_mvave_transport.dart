@@ -112,6 +112,11 @@ class FakeMvaveTransport implements MvaveMidiTransport {
   /// When true, returns error ACK status `0x01` for the next WRITE command.
   bool rejectNextWriteWithErrorAck = false;
 
+  /// Optional fault-injection hook invoked immediately after a Save command
+  /// copies the RAM working copy into [_flashSlots]. Tests may mutate
+  /// `flashBytes` to simulate read-back verification mismatches.
+  void Function(int wireSlot, Uint8List flashBytes)? onAfterFlashSave;
+
   /// Current active 0-based slot index inside the simulated pedal.
   int get activeSlotIndex => _activeSlot;
 
@@ -337,6 +342,7 @@ class FakeMvaveTransport implements MvaveMidiTransport {
           data.length == 1 &&
           data[0] == 0x00) {
         _flashSlots[saveSlot] = Uint8List.fromList(_workingCopy);
+        onAfterFlashSave?.call(saveSlot, _flashSlots[saveSlot]);
         _savedSlots.add(saveSlot);
         return _ack(0x00);
       }
