@@ -60,6 +60,7 @@ Use this copy-friendly checklist to verify release artifacts across Linux, Windo
 - [ ] **Backup Archiving**: Place an unprefixed stray `.wav` and/or overwrite an occupied slot; confirm replaced and displaced/unprefixed root WAVs are safely archived into `_baffle_backup/<YYYYMMDD_HHMMSS>/` rather than permanently deleted.
 - [ ] **`FILELIST` Cleanup Before Power Cycle**: Confirm `FILELIST` (any case) is removed from the drive root after sync, safely eject/unmount the USB drive, and disconnect USB.
 - [ ] **Hardware Playback Check**: Power-cycle the SonicIR pedal, step through all 11 dial positions with guitar/bass, and verify the pedal boots cleanly, re-indexes, and plays every slot with expected tone and no silence/glitches.
+- [ ] **One-Click Restore from `_baffle_backup/` (6B Pending)**: Click **Restore Backup...**, confirm backups list newest first, verify **Cancel** leaves the drive untouched, run a **Single Slot** and **Full Backup Set** restore, confirm bytes are restored verbatim and `_baffle_backup/` remains intact/un-nested, confirm `FILELIST` is removed, and verify fresh rescan + status banner. *(Also test over Android SAF USB-OTG.)*
 
 ---
 
@@ -134,7 +135,26 @@ Referenced from MIT-licensed [mvave-irbox-tools](https://github.com/marco-jardim
 - [x] **Power-Cycle Persistence Check**: Confirmed slot `32` retained the written IR, name, and preserved metadata across power cycle.
 - [x] **Single-Slot Restore from Verified Backup**: Confirmed **Restore Slot from Backup...** restored original slot `32` cleanly with **`Verified on flash`** read-back.
 
-### 5F. Pending Cross-Platform M-Vave Smoke Tests
+### 5F. Live Linux Mint 6A Results (Verified 2026-12-25 · CI Passed on `787b1fa`)
+
+- [x] **Release `v0.5.0` Published**: Tag on 5D/`b2e5d6b`.
+- [x] **GitHub Actions CI**: Run for Milestone 6A (`787b1fa`) passed.
+- [x] **Linux GTK Runtime Window Icon**: Visually verified on Linux Mint desktop.
+- [x] **M-Vave IR Box Auto-Detect & Read-Only Load**: Auto-detected and loaded memory cleanly on plug-in.
+- [x] **Hotplug Disconnect & Reconnect**: Both disconnect and reconnect handled cleanly.
+- [x] **Manual Disconnect Suppression**: Clicking **Disconnect** keeps the pedal disconnected across 2-second polls until physically unplugged and replugged.
+- [ ] **Dual-Device Conflict Dialog**: Live check with SonicIR + M-Vave IR Box attached simultaneously pending (SonicIR not on hand during 6A/6B).
+
+### 5G. Live Linux Mint 6B M-Vave 9-Band Parametric EQ Smoke Test (Partially Verified 2026-12-26)
+
+> **Status (2026-12-26, Linux Mint)**: 2D EQ graph rendering/interaction and saved EQ reboot persistence passed live on M-Vave IR Box (`IR-BOX_010`). Live audio listening pass remains pending (no instrument at hand during 6B testing).
+> **Safety Note**: Start on a **single slot** (e.g., Slot `32`) only after confirming the green **`32 slots · CRC32 verified`** badge is active. Keep `cab_on` / `0x1C15` untouched.
+
+- [x] **2D EQ Graph & Interaction**: Connected M-Vave IR Box (`IR-BOX_010`) — 9-band 2D EQ graph renders cleanly and functions correctly (chips, nodes, sliders, and controls).
+- [x] **Save EQ & Reboot Persistence**: Saved EQ curve persists after pedal reboot and reloads cleanly in Baffle.
+- [ ] **Live Audio Listening Pass**: Play an instrument through the pedal while toggling **EQ On** (`Refresh(1)`), dragging nodes/sliders with **Live Preview** (`Refresh(2)`), clicking **Revert**, and confirming audible tone changes match the curve.
+
+### 5H. Pending Cross-Platform M-Vave Smoke Tests
 
 - [ ] **Windows WinMM Port Name & Runtime** *(compiles cleanly in CI; Windows hardware test pending)*: Confirm Windows MIDI port name (`USB-Midi` vs `SINCO`), port hint matching, SysEx read/inspect, slot-switch, and 32-slot backup on Windows hardware.
 - [ ] **Android `MidiManager` USB-OTG** *(compiles cleanly in CI; Android hardware test pending)*: Confirm USB-MIDI enumeration, async `openDevice`, SysEx reassembly, unplug handling, and 32-slot backup over USB-OTG on Android.

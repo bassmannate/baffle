@@ -178,6 +178,12 @@ abstract class SafBridge {
   /// Lists immediate child documents inside the root of [treeUri].
   Future<List<SafDocumentEntry>> listSafTreeChildren(String treeUri);
 
+  /// Lists immediate child documents inside [parentDocumentId] within [treeUri].
+  Future<List<SafDocumentEntry>> listSafDirectoryChildren(
+    String treeUri,
+    String parentDocumentId,
+  );
+
   /// Reads raw bytes for [documentId] inside [treeUri].
   Future<Uint8List> readSafDocumentBytes(String treeUri, String documentId);
 
@@ -298,6 +304,44 @@ class MethodChannelSafBridge extends SafBridge {
     } on PlatformException catch (e) {
       throw SafException(
         e.message ?? 'Failed to list SAF tree children.',
+        code: e.code,
+        uri: treeUri,
+      );
+    }
+  }
+
+  @override
+  Future<List<SafDocumentEntry>> listSafDirectoryChildren(
+    String treeUri,
+    String parentDocumentId,
+  ) async {
+    try {
+      final rawList = await _channel.invokeMethod<List<Object?>>(
+        'listSafDirectoryChildren',
+        <String, Object?>{
+          'treeUri': treeUri,
+          'parentDocumentId': parentDocumentId,
+        },
+      );
+      if (rawList == null) {
+        return const <SafDocumentEntry>[];
+      }
+      final entries = <SafDocumentEntry>[];
+      for (final item in rawList) {
+        if (item is Map<Object?, Object?>) {
+          entries.add(SafDocumentEntry.fromMap(item));
+        }
+      }
+      return entries;
+    } on MissingPluginException {
+      throw SafException(
+        'Android SAF bridge is unavailable on this platform.',
+        code: 'MISSING_PLUGIN',
+        uri: treeUri,
+      );
+    } on PlatformException catch (e) {
+      throw SafException(
+        e.message ?? 'Failed to list SAF directory children.',
         code: e.code,
         uri: treeUri,
       );

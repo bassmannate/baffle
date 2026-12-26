@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../dsp/ir_processor.dart';
+import '../midi/mvave_eq_model.dart';
 import '../midi/mvave_preset_codec.dart';
 import '../services/mvave_backup_service.dart';
 
@@ -407,6 +408,193 @@ class MvaveRestoreConfirmDialog extends StatelessWidget {
           onPressed: () => Navigator.of(context).pop(true),
           icon: const Icon(Icons.restore, size: 17),
           label: const Text('Restore & Verify'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Dry-run confirmation dialog presented before persisting 9-band EQ changes
+/// (`0x1C00..0x1C27` + optional `eq_on`) to a single M-Vave slot's flash.
+class MvaveEqSaveConfirmDialog extends StatelessWidget {
+  const MvaveEqSaveConfirmDialog({
+    super.key,
+    required this.wireSlot,
+    required this.isAlreadyActive,
+    required this.currentPreset,
+    required this.nextEqBlock,
+    required this.nextEqOnRaw,
+    required this.backupReceipt,
+  });
+
+  final int wireSlot;
+  final bool isAlreadyActive;
+  final MvavePresetBlock currentPreset;
+  final MvaveEqBlock nextEqBlock;
+  final int nextEqOnRaw;
+  final MvaveBackupReceipt backupReceipt;
+
+  static String _hexByte(int value) =>
+      '0x${(value & 0xFF).toRadixString(16).toUpperCase().padLeft(2, '0')}';
+
+  static String _formatUtc(DateTime dt) {
+    final u = dt.toUtc();
+    return '${u.year.toString().padLeft(4, '0')}-'
+        '${u.month.toString().padLeft(2, '0')}-'
+        '${u.day.toString().padLeft(2, '0')} '
+        '${u.hour.toString().padLeft(2, '0')}:'
+        '${u.minute.toString().padLeft(2, '0')}:'
+        '${u.second.toString().padLeft(2, '0')} UTC';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final slotLabel = formatDisplaySlot(wireSlot);
+    final bandDiffs = diffMvaveEqBlocks(currentPreset.eq, nextEqBlock);
+    final changedByteCount =
+        countDifferingEqBytes(currentPreset.eq, nextEqBlock);
+    final eqOnChanged = currentPreset.eqOnRaw != nextEqOnRaw;
+
+    final steps = <String>[
+      if (!isAlreadyActive) 'Activate Slot $slotLabel',
+      'Write 40 B EQ block (0x1C00–0x1C27) & 24 B header (0x0000)',
+      if (eqOnChanged)
+        'Refresh(2) [EQ bands] + Refresh(1) [eq_on]'
+      else
+        'Refresh(2) [EQ bands]',
+      'Save to flash (0xF0000000 + $wireSlot)',
+      'Read-back verify (raw flash 0x70000000 window + name table)',
+    ];
+
+    return AlertDialog(
+      key: const ValueKey<String>('mvave_eq_save_confirm_dialog'),
+      backgroundColor: const Color(0xFF1A1E28),
+      title: Row(
+        children: <Widget>[
+          Icon(Icons.equalizer, color: scheme.primary, size: 22),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Save EQ to Slot $slotLabel',
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 520),
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              _DialogSection(
+                title: 'TARGET & VERIFIED BACKUP',
+                children: <Widget>[
+                  _DiffRow(
+                    label: 'Target Slot',
+                    value: 'Slot $slotLabel (wire $wireSlot · "${currentPreset.name}")',
+                  ),
+                  _DiffRow(
+                    label: 'Global eq_on (0x12)',
+                    value: eqOnChanged
+                        ? '${_hexByte(currentPreset.eqOnRaw)} -> ${_hexByte(nextEqOnRaw)}'
+                        : '${_hexByte(nextEqOnRaw)} (unchanged)',
+                    highlight: eqOnChanged,
+                  ),
+                  _DiffRow(
+                    label: 'Changed EQ Bytes',
+                    value: '$changedByteCount / 40 bytes in 0x1C00–0x1C27',
+                    highlight: changedByteCount > 0,
+                  ),
+                  _DiffRow(
+                    label: 'Backup Timestamp',
+                    value: _formatUtc(backupReceipt.createdAt),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              _DialogSection(
+                title: 'CHANGED BANDS (${bandDiffs.length})',
+                children: bandDiffs.isEmpty
+                    ? <Widget>[
+                        Text(
+                          'No per-band EQ parameter changes (global eq_on only).',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ]
+                    : <Widget>[
+                        for (final diff in bandDiffs)
+                          _DiffRow(
+                            label: diff.bandLabel,
+                            value: diff.summary,
+                            highlight: true,
+                          ),
+                      ],
+              ),
+              const SizedBox(height: 10),
+              _DialogSection(
+                title: 'PRESERVED BYTES (VERBATIM)',
+                children: <Widget>[
+                  _DiffRow(
+                    label: 'Reserved 0x1C15',
+                    value: '${_hexByte(currentPreset.eq.reservedByte)} (preserved)',
+                  ),
+                  _DiffRow(
+                    label: 'cab_on (0x11)',
+                    value: '${_hexByte(currentPreset.cabOnRaw)} (preserved)',
+                  ),
+                  _DiffRow(
+                    label: 'volume (0x2B)',
+                    value: '${currentPreset.volume} (${_hexByte(currentPreset.volume)})',
+                  ),
+                  const _DiffRow(
+                    label: 'IR Payload',
+                    value: '6,144 B at 0x002C–0x182B (untouched)',
+                  ),
+                  const _DiffRow(
+                    label: 'Padding Regions',
+                    value: '0x182C–0x1BFF & 0x1C28–0x1FFF (preserved)',
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              _DialogSection(
+                title: 'OPERATION STEPS',
+                children: <Widget>[
+                  for (int i = 0; i < steps.length; i++)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      child: Text(
+                        '${i + 1}. ${steps[i]}',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: scheme.onSurface,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          key: const ValueKey<String>('mvave_eq_save_cancel_button'),
+          onPressed: () => Navigator.of(context).pop(false),
+          child: const Text('Cancel'),
+        ),
+        FilledButton.icon(
+          key: const ValueKey<String>('mvave_eq_save_confirm_button'),
+          onPressed: () => Navigator.of(context).pop(true),
+          icon: const Icon(Icons.verified_outlined, size: 17),
+          label: const Text('Save & Verify'),
         ),
       ],
     );

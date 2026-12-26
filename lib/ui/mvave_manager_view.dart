@@ -12,6 +12,7 @@ import '../dsp/waveform_preview.dart';
 import '../midi/method_channel_mvave_transport.dart';
 import '../midi/midi_transport.dart';
 import '../midi/mvave_client.dart';
+import '../midi/mvave_eq_model.dart';
 import '../midi/mvave_preset_codec.dart';
 import '../midi/mvave_protocol.dart';
 import '../models/device_profile.dart';
@@ -25,6 +26,7 @@ import '../services/saf_bridge.dart';
 import 'mvave_confirm_dialogs.dart';
 import 'widgets/dsp_control_bar.dart';
 import 'widgets/ir_waveform_preview.dart';
+import 'widgets/mvave_eq_editor.dart';
 
 /// Factory producing a [MvaveMidiTransport] instance (overridable in tests).
 typedef MvaveTransportFactory = MvaveMidiTransport Function();
@@ -58,6 +60,20 @@ class _StagedMvaveIr {
   final WaveformPreviewData rawPreview;
   final Float64List shapedSamples;
   final WaveformPreviewData shapedPreview;
+}
+
+class _EqPreviewPayload {
+  const _EqPreviewPayload({
+    required this.wireSlot,
+    required this.eqBlock,
+    required this.baselinePreset,
+    this.eqOnRaw,
+  });
+
+  final int wireSlot;
+  final MvaveEqBlock eqBlock;
+  final MvavePresetBlock baselinePreset;
+  final int? eqOnRaw;
 }
 
 /// M-Vave IR Box manager workspace with backup-gated single-slot IR writing,
@@ -160,9 +176,20 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   bool _isStagingWav = false;
   bool _isWritingSlot = false;
   bool _isRestoringSlot = false;
+  bool _isSavingEq = false;
+  bool _isRevertingEq = false;
   bool? _lastReportedBusy;
   bool? _lastReportedDirty;
   int _lastHandledAutoConnectRequestId = -1;
+
+  // Live 9-band EQ draft & throttled RAM preview state.
+  late final MvaveEqPreviewThrottler<_EqPreviewPayload> _eqPreviewThrottler;
+  MvaveEqBlock? _eqDraft;
+  int? _eqOnDraftRaw;
+  int? _lastSentEqOnRaw;
+  int _selectedEqBandIndex = 2; // Peak 1 by default
+  bool _eqLivePreviewEnabled = true;
+  bool _eqPreviewSentForSlot = false;
 
   List<MidiPortInfo> _ports = const <MidiPortInfo>[];
   MidiPortInfo? _selectedPort;
@@ -218,11 +245,22 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isPickingWav ||
       _isStagingWav ||
       _isWritingSlot ||
-      _isRestoringSlot;
+      _isRestoringSlot ||
+      _isSavingEq ||
+      _isRevertingEq;
+
+  bool get _hasUnsavedEqEdits {
+    final block = _inspectedPreset;
+    if (block == null) return false;
+    final eqChanged = _eqDraft != null && _eqDraft != block.eq;
+    final eqOnChanged = _eqOnDraftRaw != null && _eqOnDraftRaw != block.eqOnRaw;
+    return eqChanged || eqOnChanged;
+  }
 
   bool get _hasUnsavedEdits =>
       _stagedIr != null ||
       _enableCabOptIn ||
+      _hasUnsavedEqEdits ||
       (_inspectedPreset != null &&
           _slotNameController.text != _inspectedPreset!.name);
 
@@ -252,6 +290,18 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     _slotNameController = TextEditingController();
     _transport = widget.transportFactory?.call() ??
         MethodChannelMvaveTransport(logger: _logger);
+    _eqPreviewThrottler = MvaveEqPreviewThrottler<_EqPreviewPayload>(
+      interval: _transport is MethodChannelMvaveTransport
+          ? const Duration(milliseconds: 120)
+          : const Duration(milliseconds: 30),
+      onSend: (payload) => _sendEqRamPreview(payload),
+      onError: (error) {
+        if (!mounted) return;
+        setState(() {
+          _errorMessage = 'EQ live preview failed: $error';
+        });
+      },
+    );
 
     final isRealTransport = _transport is MethodChannelMvaveTransport;
     final chunkSize = isRealTransport
@@ -289,6 +339,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
 
   @override
   void dispose() {
+    _eqPreviewThrottler.dispose();
     _disconnectSub?.cancel();
     _disconnectSub = null;
     _fileDropSub?.cancel();
@@ -405,10 +456,251 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     _slotNameError = name.isEmpty ? _validateSlotName(name) : null;
   }
 
+  void _resetEqDraft(MvavePresetBlock? block) {
+    _eqPreviewThrottler.cancel();
+    _eqDraft = block?.eq;
+    _eqOnDraftRaw = block?.eqOnRaw;
+    _lastSentEqOnRaw = block?.eqOnRaw;
+    _eqPreviewSentForSlot = false;
+  }
+
+  Future<void> _sendEqRamPreview(_EqPreviewPayload payload) async {
+    final receipt = _verifiedReceipt;
+    if (!_isConnected || !_hasVerifiedBackup || receipt == null) {
+      return;
+    }
+    await _client.previewEqInWorkingCopy(
+      wireSlot: payload.wireSlot,
+      eqBlock: payload.eqBlock,
+      baselinePreset: payload.baselinePreset,
+      eqOnRaw: payload.eqOnRaw,
+      backupReceipt: receipt,
+      backupService: _backupService,
+      verifyBackupOnDisk: false,
+    );
+    if (mounted && _inspectedSlotIndex == payload.wireSlot) {
+      _eqPreviewSentForSlot = true;
+      _activeSlotIndex = payload.wireSlot;
+      if (payload.eqOnRaw != null) {
+        _lastSentEqOnRaw = payload.eqOnRaw;
+      }
+    }
+  }
+
+  void _onEqBandChanged(MvaveEqBand nextBand) {
+    final block = _inspectedPreset;
+    if (block == null || !_hasVerifiedBackup || _isBusy) {
+      return;
+    }
+    final currentEq = _eqDraft ?? block.eq;
+    final nextEq = updateMvaveEqBand(currentEq, nextBand);
+    final effectiveEqOn = _eqOnDraftRaw ?? block.eqOnRaw;
+    setState(() {
+      _eqDraft = nextEq;
+    });
+    if (_eqLivePreviewEnabled) {
+      _eqPreviewThrottler.schedule(
+        _EqPreviewPayload(
+          wireSlot: _inspectedSlotIndex,
+          eqBlock: nextEq,
+          baselinePreset: block,
+          eqOnRaw: effectiveEqOn != _lastSentEqOnRaw ? effectiveEqOn : null,
+        ),
+      );
+    }
+  }
+
+  void _onGlobalEqEnabledChanged(bool enabled) {
+    final block = _inspectedPreset;
+    if (block == null || !_hasVerifiedBackup || _isBusy) {
+      return;
+    }
+    final nextEqOnRaw = enabled ? 1 : 0;
+    final currentEq = _eqDraft ?? block.eq;
+    setState(() {
+      _eqOnDraftRaw = nextEqOnRaw;
+    });
+    if (_eqLivePreviewEnabled) {
+      _eqPreviewThrottler.schedule(
+        _EqPreviewPayload(
+          wireSlot: _inspectedSlotIndex,
+          eqBlock: currentEq,
+          baselinePreset: block,
+          eqOnRaw: nextEqOnRaw != _lastSentEqOnRaw ? nextEqOnRaw : null,
+        ),
+      );
+    }
+  }
+
+  void _onLivePreviewChanged(bool enabled) {
+    setState(() {
+      _eqLivePreviewEnabled = enabled;
+    });
+    if (!enabled) {
+      _eqPreviewThrottler.cancel();
+    } else if (_hasUnsavedEqEdits && _inspectedPreset != null) {
+      final block = _inspectedPreset!;
+      final nextEq = _eqDraft ?? block.eq;
+      final nextEqOn = _eqOnDraftRaw ?? block.eqOnRaw;
+      _eqPreviewThrottler.schedule(
+        _EqPreviewPayload(
+          wireSlot: _inspectedSlotIndex,
+          eqBlock: nextEq,
+          baselinePreset: block,
+          eqOnRaw: nextEqOn != _lastSentEqOnRaw ? nextEqOn : null,
+        ),
+      );
+    }
+  }
+
+  Future<void> _revertEqDraft() async {
+    final block = _inspectedPreset;
+    if (block == null || _isBusy) return;
+    _eqPreviewThrottler.cancel();
+    final shouldReapplyHardware =
+        _eqPreviewSentForSlot && _isConnected && _hasVerifiedBackup;
+    final targetSlot = _inspectedSlotIndex;
+
+    setState(() {
+      _clearOperationFeedback();
+      _eqDraft = block.eq;
+      _eqOnDraftRaw = block.eqOnRaw;
+      _isRevertingEq = shouldReapplyHardware;
+    });
+
+    if (!shouldReapplyHardware) {
+      if (mounted) {
+        setState(() {
+          _statusMessage = 'Reverted unsaved EQ changes.';
+        });
+      }
+      return;
+    }
+
+    try {
+      await _client.previewEqInWorkingCopy(
+        wireSlot: targetSlot,
+        eqBlock: block.eq,
+        baselinePreset: block,
+        eqOnRaw: block.eqOnRaw,
+        backupReceipt: _verifiedReceipt,
+        backupService: _backupService,
+      );
+      if (!mounted) return;
+      setState(() {
+        _eqPreviewSentForSlot = false;
+        _statusMessage =
+            'Reverted Slot ${formatDisplaySlot(targetSlot)} EQ in RAM to saved flash values.';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = 'Failed to revert EQ in RAM: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isRevertingEq = false);
+      }
+    }
+  }
+
+  Future<void> _confirmAndSaveEq() async {
+    final block = _inspectedPreset;
+    final receipt = _verifiedReceipt;
+    if (!_isConnected ||
+        !_hasVerifiedBackup ||
+        _isBusy ||
+        block == null ||
+        receipt == null ||
+        !_hasUnsavedEqEdits) {
+      return;
+    }
+
+    _eqPreviewThrottler.cancel();
+    final targetSlot = _inspectedSlotIndex;
+    final nextEq = _eqDraft ?? block.eq;
+    final nextEqOn = _eqOnDraftRaw ?? block.eqOnRaw;
+
+    setState(_clearOperationFeedback);
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => MvaveEqSaveConfirmDialog(
+        wireSlot: targetSlot,
+        isAlreadyActive: targetSlot == _activeSlotIndex,
+        currentPreset: block,
+        nextEqBlock: nextEq,
+        nextEqOnRaw: nextEqOn,
+        backupReceipt: receipt,
+      ),
+    );
+    if (!mounted || confirmed != true) {
+      return;
+    }
+
+    setState(() {
+      _isSavingEq = true;
+      _writeProgress = null;
+      _clearOperationFeedback();
+    });
+
+    try {
+      final result = await _client.saveEqToSlot(
+        wireSlot: targetSlot,
+        eqBlock: nextEq,
+        eqOnRaw: nextEqOn != block.eqOnRaw ? nextEqOn : null,
+        baselinePreset: block,
+        backupReceipt: receipt,
+        backupService: _backupService,
+        onProgress: (progress) {
+          if (!mounted) return;
+          setState(() => _writeProgress = progress);
+        },
+      );
+      if (!mounted) return;
+
+      final readbackBlock = result.verifiedPreset;
+      setState(() {
+        _activeSlotIndex = targetSlot;
+        _inspectedPreset = readbackBlock;
+        _resetEqDraft(readbackBlock);
+        if (result.isVerified) {
+          _verifiedFlashMessage =
+              'Verified on flash: Saved 9-band EQ for Slot '
+              '${formatDisplaySlot(targetSlot)} '
+              '(eq_on=0x${_hexByte(readbackBlock.eqOnRaw)}, '
+              '0x1C15=0x${_hexByte(readbackBlock.eq.reservedByte)}) · '
+              '${_formatElapsed(result.elapsed)}.';
+        } else {
+          _lastMismatch = result.verification;
+        }
+      });
+    } on MvaveBackupRequiredException catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.message);
+    } on MvaveMidiBridgeException catch (e) {
+      if (!mounted) return;
+      setState(() => _errorMessage = e.message);
+    } catch (e) {
+      if (!mounted) return;
+      setState(
+        () => _errorMessage =
+            'Failed to save EQ to Slot ${formatDisplaySlot(targetSlot)}: $e',
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSavingEq = false;
+          _writeProgress = null;
+        });
+      }
+    }
+  }
+
   void _onUnexpectedDisconnect(String reason) {
     if (!mounted) return;
     final disconnectedPortId = _selectedPort?.id;
     _inspectToken++;
+    _eqPreviewThrottler.cancel();
     _client.clearSessionBackupReceipt();
     setState(() {
       _isConnected = false;
@@ -420,11 +712,14 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isStagingWav = false;
       _isWritingSlot = false;
       _isRestoringSlot = false;
+      _isSavingEq = false;
+      _isRevertingEq = false;
       _cancelBackupRequested = false;
       _writeProgress = null;
       _deviceInfo = null;
       _inspectedPreset = null;
       _inspectedWaveform = null;
+      _resetEqDraft(null);
       _stagedIr = null;
       _enableCabOptIn = false;
       _inspectError = null;
@@ -595,6 +890,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   }) async {
     final disconnectedPortId = _selectedPort?.id;
     _inspectToken++;
+    _eqPreviewThrottler.cancel();
     _cancelBackupRequested = true;
     await _safeCloseTransport();
     _client.clearSessionBackupReceipt();
@@ -608,11 +904,14 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isStagingWav = false;
       _isWritingSlot = false;
       _isRestoringSlot = false;
+      _isSavingEq = false;
+      _isRevertingEq = false;
       _cancelBackupRequested = false;
       _writeProgress = null;
       _deviceInfo = null;
       _inspectedPreset = null;
       _inspectedWaveform = null;
+      _resetEqDraft(null);
       _stagedIr = null;
       _enableCabOptIn = false;
       _inspectError = null;
@@ -642,6 +941,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       return;
     }
     final token = ++_inspectToken;
+    _eqPreviewThrottler.cancel();
     setState(() {
       _inspectedSlotIndex = wireSlot;
       _isInspectingSlot = true;
@@ -652,6 +952,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _waveformDisplayMode = WaveformDisplayMode.shaped;
       _verifiedFlashMessage = null;
       _lastMismatch = null;
+      _resetEqDraft(null);
     });
 
     try {
@@ -666,6 +967,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       setState(() {
         _inspectedPreset = block;
         _inspectedWaveform = preview;
+        _resetEqDraft(block);
         _isInspectingSlot = false;
         _syncSlotNameController(block.name);
       });
@@ -1075,6 +1377,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         _slotNames = List<String?>.unmodifiable(updatedNames);
         _inspectedPreset = readbackBlock;
         _inspectedWaveform = readbackWaveform;
+        _resetEqDraft(readbackBlock);
         _syncSlotNameController(readbackBlock.name);
         _enableCabOptIn = false;
         if (result.isVerified) {
@@ -1187,6 +1490,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         _slotNames = List<String?>.unmodifiable(updatedNames);
         _inspectedPreset = readbackBlock;
         _inspectedWaveform = readbackWaveform;
+        _resetEqDraft(readbackBlock);
         _syncSlotNameController(readbackBlock.name);
         _stagedIr = null;
         _enableCabOptIn = false;
@@ -1388,12 +1692,12 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                               child: Row(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: <Widget>[
-                                  Expanded(
+                                  SizedBox(
+                                    width: 340,
                                     child: _buildSlotListContainer(theme, scheme),
                                   ),
                                   const SizedBox(width: 14),
-                                  SizedBox(
-                                    width: 390,
+                                  Expanded(
                                     child: SingleChildScrollView(
                                       child: _buildInspectorPanel(
                                         theme,
@@ -1982,7 +2286,11 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         children: <Widget>[
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
-            child: Row(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 2,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: <Widget>[
                 Text(
                   'PRESET SLOTS (01–32)',
@@ -1992,7 +2300,6 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                     fontWeight: FontWeight.w700,
                   ),
                 ),
-                const Spacer(),
                 Text(
                   'Tap to inspect',
                   style: theme.textTheme.labelSmall?.copyWith(
@@ -2431,6 +2738,27 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
             ],
           ),
         ),
+        if (block != null) ...<Widget>[
+          const SizedBox(height: 10),
+          MvaveEqEditor(
+            eqBlock: _eqDraft ?? block.eq,
+            eqOnRaw: _eqOnDraftRaw ?? block.eqOnRaw,
+            selectedBandIndex: _selectedEqBandIndex,
+            livePreviewEnabled: _eqLivePreviewEnabled,
+            hasVerifiedBackup: hasBackup,
+            hasUnsavedChanges: _hasUnsavedEqEdits,
+            isBusy: _isBusy,
+            isSaving: _isSavingEq,
+            onSelectedBandChanged: (index) {
+              setState(() => _selectedEqBandIndex = index);
+            },
+            onBandChanged: _onEqBandChanged,
+            onGlobalEqEnabledChanged: _onGlobalEqEnabledChanged,
+            onLivePreviewChanged: _onLivePreviewChanged,
+            onRevert: _revertEqDraft,
+            onSave: _confirmAndSaveEq,
+          ),
+        ],
       ],
     );
   }

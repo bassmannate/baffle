@@ -77,6 +77,22 @@ class SafUsbBridge(
                 runIo(result) { listSafTreeChildrenInternal(treeUri) }
                 true
             }
+            "listSafDirectoryChildren" -> {
+                val treeUri = call.argument<String>("treeUri")
+                val parentDocumentId = call.argument<String>("parentDocumentId")
+                if (treeUri.isNullOrBlank() || parentDocumentId.isNullOrBlank()) {
+                    result.error(
+                        "INVALID_ARGS",
+                        "Missing required arguments 'treeUri' and 'parentDocumentId'.",
+                        null,
+                    )
+                    return true
+                }
+                runIo(result) {
+                    listChildrenOfDocument(Uri.parse(treeUri), parentDocumentId)
+                }
+                true
+            }
             "readSafDocumentBytes" -> {
                 val treeUri = call.argument<String>("treeUri")
                 val documentId = call.argument<String>("documentId")

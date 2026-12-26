@@ -46,6 +46,9 @@ class FakeSafBridge extends SafBridge {
 
   int _docSeq = 0;
   final Map<String, _FakeSafDoc> _rootDocs = <String, _FakeSafDoc>{};
+  final Map<String, _FakeSafDoc> _allDocsById = <String, _FakeSafDoc>{};
+  final Map<String, List<_FakeSafDoc>> _childrenByParentId =
+      <String, List<_FakeSafDoc>>{};
   final Map<String, Uint8List> backupFiles = <String, Uint8List>{};
 
   int pickTreeCalls = 0;
@@ -61,26 +64,74 @@ class FakeSafBridge extends SafBridge {
     String mimeType = 'audio/wav',
   }) {
     final docId = 'doc_${++_docSeq}';
-    _rootDocs[docId] = _FakeSafDoc(
+    final doc = _FakeSafDoc(
       documentId: docId,
       name: name,
       mimeType: mimeType,
       isDirectory: false,
       bytes: Uint8List.fromList(bytes),
     );
+    _rootDocs[docId] = doc;
+    _allDocsById[docId] = doc;
     return docId;
   }
 
   String seedDirectory(String name) {
     final docId = 'dir_${++_docSeq}';
-    _rootDocs[docId] = _FakeSafDoc(
+    final doc = _FakeSafDoc(
       documentId: docId,
       name: name,
       mimeType: 'vnd.android.document/directory',
       isDirectory: true,
       bytes: Uint8List(0),
     );
+    _rootDocs[docId] = doc;
+    _allDocsById[docId] = doc;
+    _childrenByParentId.putIfAbsent(docId, () => <_FakeSafDoc>[]);
     return docId;
+  }
+
+  String seedChildFile(
+    String parentDocId,
+    String name,
+    Uint8List bytes, {
+    String mimeType = 'audio/wav',
+  }) {
+    final docId = 'doc_${++_docSeq}';
+    final doc = _FakeSafDoc(
+      documentId: docId,
+      name: name,
+      mimeType: mimeType,
+      isDirectory: false,
+      bytes: Uint8List.fromList(bytes),
+    );
+    _allDocsById[docId] = doc;
+    _childrenByParentId.putIfAbsent(parentDocId, () => <_FakeSafDoc>[]).add(doc);
+    return docId;
+  }
+
+  String seedChildDirectory(String parentDocId, String name) {
+    final docId = 'dir_${++_docSeq}';
+    final doc = _FakeSafDoc(
+      documentId: docId,
+      name: name,
+      mimeType: 'vnd.android.document/directory',
+      isDirectory: true,
+      bytes: Uint8List(0),
+    );
+    _allDocsById[docId] = doc;
+    _childrenByParentId.putIfAbsent(parentDocId, () => <_FakeSafDoc>[]).add(doc);
+    _childrenByParentId.putIfAbsent(docId, () => <_FakeSafDoc>[]);
+    return docId;
+  }
+
+  String? findRootDirectoryId(String name) {
+    for (final doc in _rootDocs.values) {
+      if (doc.isDirectory && doc.name.toLowerCase() == name.toLowerCase()) {
+        return doc.documentId;
+      }
+    }
+    return null;
   }
 
   Uint8List? readRootFileByName(String name) {
@@ -148,12 +199,40 @@ class FakeSafBridge extends SafBridge {
   }
 
   @override
+  Future<List<SafDocumentEntry>> listSafDirectoryChildren(
+    String treeUri,
+    String parentDocumentId,
+  ) async {
+    _ensureReachable(treeUri);
+    final parent = _allDocsById[parentDocumentId];
+    if (parent == null || !parent.isDirectory) {
+      throw SafException(
+        'Directory not found: $parentDocumentId',
+        code: 'SAF_IO_ERROR',
+        uri: treeUri,
+      );
+    }
+    final children = _childrenByParentId[parentDocumentId] ?? const <_FakeSafDoc>[];
+    return children
+        .map(
+          (d) => SafDocumentEntry(
+            documentId: d.documentId,
+            name: d.name,
+            mimeType: d.mimeType,
+            size: d.bytes.length,
+            isDirectory: d.isDirectory,
+          ),
+        )
+        .toList();
+  }
+
+  @override
   Future<Uint8List> readSafDocumentBytes(
     String treeUri,
     String documentId,
   ) async {
     _ensureReachable(treeUri);
-    final doc = _rootDocs[documentId];
+    final doc = _allDocsById[documentId];
     if (doc == null || doc.isDirectory) {
       throw SafException(
         'Document not found: $documentId',
@@ -184,6 +263,7 @@ class FakeSafBridge extends SafBridge {
     }
     if (existingId != null) {
       _rootDocs.remove(existingId);
+      _allDocsById.remove(existingId);
     }
     return seedFile(fileName, bytes, mimeType: mimeType);
   }
@@ -193,6 +273,7 @@ class FakeSafBridge extends SafBridge {
     _ensureReachable(treeUri);
     final removed = _rootDocs.remove(documentId);
     if (removed != null) {
+      _allDocsById.remove(documentId);
       deletedNames.add(removed.name);
       return true;
     }
@@ -214,13 +295,13 @@ class FakeSafBridge extends SafBridge {
         uri: treeUri,
       );
     }
-    if (!_rootDocs.values
-        .any((d) => d.isDirectory && d.name == '_baffle_backup')) {
-      seedDirectory('_baffle_backup');
-    }
+    var backupDirId = findRootDirectoryId('_baffle_backup');
+    backupDirId ??= seedDirectory('_baffle_backup');
+    seedChildFile(backupDirId, backupFileName, doc.bytes, mimeType: doc.mimeType);
     backupFiles[backupFileName] = Uint8List.fromList(doc.bytes);
     archivedBackupNames.add(backupFileName);
     _rootDocs.remove(documentId);
+    _allDocsById.remove(documentId);
     return backupFileName;
   }
 
@@ -631,6 +712,85 @@ void main() {
       expect(loaded.slots[0].displayName, 'PedalClean');
       expect(loaded.slots[0].sourceFilePath, isNotNull);
       expect(File(loaded.slots[0].sourceFilePath!).lengthSync(), 3116);
+    });
+
+    test('lists SAF flat & subdirectory backups newest first and performs verbatim full & single-slot restore with FILELIST cleanup', () async {
+      // Seed original slot files + stray + FILELIST
+      final originalSlot1 = Uint8List.fromList(<int>[0x10, 0x20, 0x30, 0x40, 0x55]);
+      final originalSlot2 = _encodeSonicIrWav(marker: 0.33);
+      fakeSaf
+        ..seedFile('01 OldOne.wav', originalSlot1)
+        ..seedFile('02 OldTwo.wav', originalSlot2)
+        ..seedFile('FILELIST', Uint8List.fromList(ascii.encode('IDX')),
+            mimeType: 'application/octet-stream');
+
+      // Missing _baffle_backup/ returns empty list gracefully.
+      expect(await service.listBackups(drivePath: testTreeUri), isEmpty);
+
+      // Sync clears/replaces both slots, archiving them as flat timestamped files.
+      final localWav = '${localIrDir.path}/01 Replacement.wav';
+      await File(localWav).writeAsBytes(_encode48kStereo16BitWav());
+      final scan = await service.scanDrive(testTreeUri);
+      final slots = List<IrSlot>.from(scan.slots);
+      slots[0] = IrSlot(
+        slotNumber: 1,
+        displayName: 'Replacement',
+        sourceFilePath: localWav,
+        status: SlotStatus.pendingConvert,
+      );
+      slots[1] = IrSlot.empty(2);
+
+      await service.syncToDrive(drivePath: testTreeUri, slots: slots);
+
+      // Also seed an older subdirectory backup directly inside _baffle_backup/
+      final backupDirId = fakeSaf.findRootDirectoryId('_baffle_backup')!;
+      final olderSubId = fakeSaf.seedChildDirectory(backupDirId, '20250101_090000');
+      final olderSlot1 = _encodeSonicIrWav(marker: 0.11);
+      fakeSaf.seedChildFile(olderSubId, '01 Ancient.wav', olderSlot1);
+
+      final backups = await service.listBackups(drivePath: testTreeUri);
+      expect(backups.length, 2);
+      // Newest first (2026-12-13 before 2025-01-01)
+      expect(backups[0].id, '20261213_161530');
+      expect(backups[0].isFlat, isTrue);
+      expect(backups[1].id, '20250101_090000');
+      expect(backups[1].isFlat, isFalse);
+
+      // Re-add FILELIST to verify restore deletes it.
+      fakeSaf.seedFile('FILELIST', Uint8List.fromList(<int>[7, 8, 9]),
+          mimeType: 'application/octet-stream');
+
+      final backupCountBefore = fakeSaf.archivedBackupNames.length;
+
+      // Single-slot restore of Slot 02 from newest backup.
+      final singleResult = await service.restoreFromBackup(
+        drivePath: testTreeUri,
+        backupSet: backups[0],
+        singleSlotNumber: 2,
+      );
+      expect(singleResult.restoredFiles, <String>['02 OldTwo.wav']);
+      expect(singleResult.indexFileDeleted, isTrue);
+      expect(fakeSaf.hasRootEntry('FILELIST'), isFalse);
+      expect(fakeSaf.readRootFileByName('02 OldTwo.wav'), originalSlot2);
+      expect(fakeSaf.hasRootEntry('01 Replacement.wav'), isTrue);
+      expect(fakeSaf.archivedBackupNames.length, backupCountBefore);
+
+      // Full restore verbatim (even non-WAV sentinel bytes in 01 OldOne.wav are untouched!).
+      fakeSaf.seedFile('FILELIST.DAT', Uint8List.fromList(<int>[1]),
+          mimeType: 'application/octet-stream');
+      final fullResult = await service.restoreFromBackup(
+        drivePath: testTreeUri,
+        backupSet: backups[0],
+      );
+      expect(fullResult.restoredFiles, <String>['01 OldOne.wav', '02 OldTwo.wav']);
+      expect(fullResult.removedRootFiles, contains('01 Replacement.wav'));
+      expect(fullResult.removedRootFiles, contains('02 OldTwo.wav'));
+      expect(fullResult.deletedIndexFiles, <String>['FILELIST.DAT']);
+      expect(fakeSaf.hasRootEntry('01 Replacement.wav'), isFalse);
+      expect(fakeSaf.hasRootEntry('FILELIST.DAT'), isFalse);
+      expect(fakeSaf.readRootFileByName('01 OldOne.wav'), originalSlot1);
+      expect(fakeSaf.readRootFileByName('02 OldTwo.wav'), originalSlot2);
+      expect(fakeSaf.archivedBackupNames.length, backupCountBefore);
     });
   });
 }

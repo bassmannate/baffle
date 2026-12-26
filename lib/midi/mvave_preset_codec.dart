@@ -228,6 +228,119 @@ class MvaveEqBlock {
     return MvaveEqBlock.parse(buf);
   }
 
+  /// Encodes all 9 EQ bands into an exact 40-byte block matching the verified
+  /// `0x1C00..0x1C27` hardware layout.
+  ///
+  /// Preserves [reservedByte] (`0x1C15`, observed `0xFF`) verbatim and clamps
+  /// out-of-range values to verified hardware limits.
+  factory MvaveEqBlock.encode({
+    required List<int> bandEnable,
+    required List<int> peakQRaw,
+    required List<int> peakGainTenthsDb,
+    required int lowShelfGainTenthsDb,
+    required int highShelfGainTenthsDb,
+    required int reservedByte,
+    required List<int> peakFreqHz,
+    required int lowShelfFreqHz,
+    required int highShelfFreqHz,
+    required int lpfFreqHz,
+    required int hpfFreqHz,
+  }) {
+    if (bandEnable.length != 9) {
+      throw ArgumentError.value(
+        bandEnable.length,
+        'bandEnable.length',
+        'Expected 9 band enable flags.',
+      );
+    }
+    if (peakQRaw.length != 5) {
+      throw ArgumentError.value(
+        peakQRaw.length,
+        'peakQRaw.length',
+        'Expected 5 peak Q values.',
+      );
+    }
+    if (peakGainTenthsDb.length != 5) {
+      throw ArgumentError.value(
+        peakGainTenthsDb.length,
+        'peakGainTenthsDb.length',
+        'Expected 5 peak gain values.',
+      );
+    }
+    if (peakFreqHz.length != 5) {
+      throw ArgumentError.value(
+        peakFreqHz.length,
+        'peakFreqHz.length',
+        'Expected 5 peak frequency values.',
+      );
+    }
+
+    final buf = Uint8List(MvavePresetLayout.eqLength);
+    for (int i = 0; i < 9; i++) {
+      buf[i] = bandEnable[i] != 0 ? 1 : 0;
+    }
+    for (int i = 0; i < 5; i++) {
+      buf[9 + i] = peakQRaw[i].clamp(1, 160);
+    }
+    for (int i = 0; i < 5; i++) {
+      buf[14 + i] = peakGainTenthsDb[i].clamp(-120, 120) & 0xFF;
+    }
+    buf[19] = lowShelfGainTenthsDb.clamp(-120, 120) & 0xFF;
+    buf[20] = highShelfGainTenthsDb.clamp(-120, 120) & 0xFF;
+    buf[21] = reservedByte & 0xFF;
+    for (int i = 0; i < 5; i++) {
+      _writeUint16Le(buf, 22 + 2 * i, peakFreqHz[i].clamp(20, 20000));
+    }
+    _writeUint16Le(buf, 32, lowShelfFreqHz.clamp(20, 20000));
+    _writeUint16Le(buf, 34, highShelfFreqHz.clamp(20, 20000));
+    _writeUint16Le(buf, 36, lpfFreqHz.clamp(20, 20000));
+    _writeUint16Le(buf, 38, hpfFreqHz.clamp(20, 20000));
+    return MvaveEqBlock.parse(buf);
+  }
+
+  /// Returns a copy with specified fields updated while preserving
+  /// [reservedByte] (`0x1C15`) and all untouched fields verbatim.
+  MvaveEqBlock copyWith({
+    List<int>? bandEnable,
+    List<int>? peakQRaw,
+    List<int>? peakGainTenthsDb,
+    int? lowShelfGainTenthsDb,
+    int? highShelfGainTenthsDb,
+    List<int>? peakFreqHz,
+    int? lowShelfFreqHz,
+    int? highShelfFreqHz,
+    int? lpfFreqHz,
+    int? hpfFreqHz,
+  }) {
+    return MvaveEqBlock.encode(
+      bandEnable: bandEnable ?? this.bandEnable,
+      peakQRaw: peakQRaw ?? this.peakQRaw,
+      peakGainTenthsDb: peakGainTenthsDb ?? this.peakGainTenthsDb,
+      lowShelfGainTenthsDb: lowShelfGainTenthsDb ?? this.lowShelfGainTenthsDb,
+      highShelfGainTenthsDb:
+          highShelfGainTenthsDb ?? this.highShelfGainTenthsDb,
+      reservedByte: reservedByte,
+      peakFreqHz: peakFreqHz ?? this.peakFreqHz,
+      lowShelfFreqHz: lowShelfFreqHz ?? this.lowShelfFreqHz,
+      highShelfFreqHz: highShelfFreqHz ?? this.highShelfFreqHz,
+      lpfFreqHz: lpfFreqHz ?? this.lpfFreqHz,
+      hpfFreqHz: hpfFreqHz ?? this.hpfFreqHz,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! MvaveEqBlock) return false;
+    for (int i = 0; i < _rawBytes.length; i++) {
+      if (_rawBytes[i] != other._rawBytes[i]) return false;
+    }
+    return true;
+  }
+
+  @override
+  int get hashCode => Object.hashAll(_rawBytes);
+
   final Uint8List _rawBytes;
 
   /// Copy of the exact 40-byte EQ payload.
@@ -600,6 +713,30 @@ class MvavePresetBlock {
       }
       next[MvavePresetLayout.cabOnOffset] = cabOnRaw;
     }
+    if (eqOnRaw != null) {
+      if (eqOnRaw < 0 || eqOnRaw > 0xFF) {
+        throw RangeError.range(eqOnRaw, 0, 0xFF, 'eqOnRaw');
+      }
+      next[MvavePresetLayout.eqOnOffset] = eqOnRaw;
+    }
+    return MvavePresetBlock._(next);
+  }
+
+  /// Returns a rebuilt 8,192-byte preset block updating only the 40-byte EQ
+  /// block at `0x1C00..0x1C27` (and optionally `eq_on` at `0x0012`) while
+  /// preserving ALL other bytes verbatim (`name`, post-NUL leftovers, `cab_on`
+  /// including `0xFF`, `"patch"`, `"CAB\0"`, `cab_name`, `cab_type`, `volume`,
+  /// 6,144-byte IR payload, `padding1`, and `padding2`).
+  MvavePresetBlock withEq({
+    required MvaveEqBlock eqBlock,
+    int? eqOnRaw,
+  }) {
+    final next = Uint8List.fromList(_rawBytes);
+    next.setRange(
+      MvavePresetLayout.eqOffset,
+      MvavePresetLayout.eqEndOffset,
+      eqBlock.rawBytes,
+    );
     if (eqOnRaw != null) {
       if (eqOnRaw < 0 || eqOnRaw > 0xFF) {
         throw RangeError.range(eqOnRaw, 0, 0xFF, 'eqOnRaw');

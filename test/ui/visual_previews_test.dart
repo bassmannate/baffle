@@ -144,7 +144,10 @@ void main() {
     expect(bypassPainter.curve.isBypassed, isTrue);
 
     // Enable HPF and boost Mid -> curve painter updates with non-bypassed settings.
-    await tester.tap(find.byKey(const ValueKey<String>('tone_hpf_switch')));
+    final hpfSwitch = find.byKey(const ValueKey<String>('tone_hpf_switch'));
+    await tester.ensureVisible(hpfSwitch);
+    await tester.pumpAndSettle();
+    await tester.tap(hpfSwitch);
     await tester.pumpAndSettle();
     await tester.drag(
       find.byKey(const ValueKey<String>('tone_mid_gain_slider')),
@@ -165,9 +168,11 @@ void main() {
     expect(activePainter.shouldRepaint(bypassPainter), isTrue);
 
     // Reset / Bypass restores flat curve label.
-    await tester.tap(
-      find.byKey(const ValueKey<String>('tone_shaping_reset_button')),
-    );
+    final resetBtn =
+        find.byKey(const ValueKey<String>('tone_shaping_reset_button'));
+    await tester.ensureVisible(resetBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(resetBtn);
     await tester.pumpAndSettle();
     expect(find.text('Flat (bypass)'), findsOneWidget);
     expect(tester.takeException(), isNull);
@@ -266,7 +271,10 @@ void main() {
       find.byKey(const ValueKey<String>('tone_shaping_toggle_button')),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey<String>('tone_hpf_switch')));
+    final hpfSwitch = find.byKey(const ValueKey<String>('tone_hpf_switch'));
+    await tester.ensureVisible(hpfSwitch);
+    await tester.pumpAndSettle();
+    await tester.tap(hpfSwitch);
     await tester.pumpAndSettle();
     expect(
       find.textContaining('Shaped (EQ) · 1,024 smp · 23.2 ms'),

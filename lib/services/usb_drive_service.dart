@@ -10,6 +10,139 @@ import 'desktop_picker_service.dart';
 import 'diagnostic_logger.dart';
 import 'saf_bridge.dart';
 
+/// Represents a single WAV file stored inside `_baffle_backup/`.
+class SonicIrBackupFile {
+  const SonicIrBackupFile({
+    required this.originalFileName,
+    required this.storedName,
+    required this.byteSize,
+    this.slotNumber,
+    this.sourcePath,
+    this.safDocumentId,
+  });
+
+  /// Original root filename (with any SAF timestamp prefix stripped).
+  final String originalFileName;
+
+  /// Filename as stored inside `_baffle_backup/`.
+  final String storedName;
+
+  /// Raw file length in bytes.
+  final int byteSize;
+
+  /// Parsed 1-based slot number (`1..11`) if the filename carries a valid slot
+  /// prefix, otherwise `null`.
+  final int? slotNumber;
+
+  /// Local filesystem path for desktop backups (`dart:io`).
+  final String? sourcePath;
+
+  /// Android SAF document ID for SAF backups.
+  final String? safDocumentId;
+
+  /// Two-digit zero-padded slot label (`01`..`11`), or `null` if unprefixed.
+  String? get formattedSlotNumber =>
+      slotNumber != null ? slotNumber!.toString().padLeft(2, '0') : null;
+}
+
+/// Logical backup set discovered inside `_baffle_backup/` (either a desktop
+/// timestamped subdirectory, a group of SAF timestamp-prefixed flat files, or
+/// ungrouped legacy flat WAV files).
+class SonicIrBackupSet {
+  const SonicIrBackupSet({
+    required this.id,
+    required this.displayLabel,
+    required this.locationLabel,
+    required this.files,
+    this.timestamp,
+    this.isFlat = false,
+  });
+
+  /// Stable backup identifier (e.g., `20261213_143045`, `20261213_143045_1`, or `ungrouped`).
+  final String id;
+
+  /// Parsed timestamp when available (used for newest-first sorting).
+  final DateTime? timestamp;
+
+  /// Readable timestamp or label shown in the picker UI.
+  final String displayLabel;
+
+  /// Relative directory location (e.g., `_baffle_backup/20261213_143045/`).
+  final String locationLabel;
+
+  /// WAV files belonging to this backup set, ordered by slot number then name.
+  final List<SonicIrBackupFile> files;
+
+  /// Whether files reside directly inside `_baffle_backup/` (SAF/legacy flat layout).
+  final bool isFlat;
+
+  /// Subset of [files] with identifiable slot numbers (`1..slotCount`).
+  List<SonicIrBackupFile> get slotFiles =>
+      files.where((f) => f.slotNumber != null).toList(growable: false);
+
+  /// Concise summary (e.g., `3 files · Slots 01, 02, 04`).
+  String get slotSummary {
+    final fileWord = files.length == 1 ? '1 file' : '${files.length} files';
+    final slots = slotFiles
+        .map((f) => f.formattedSlotNumber!)
+        .toSet()
+        .toList()
+      ..sort();
+    if (slots.isEmpty) {
+      return '$fileWord · unprefixed';
+    }
+    return '$fileWord · Slots ${slots.join(', ')}';
+  }
+}
+
+/// Dry-run preview produced before restoring files from `_baffle_backup/`.
+class SonicIrRestorePreview {
+  const SonicIrRestorePreview({
+    required this.drivePath,
+    required this.profile,
+    required this.backupSet,
+    required this.filesToRestore,
+    required this.overwrittenOrRemovedRootFiles,
+    required this.indexFilesToDelete,
+    this.singleSlotNumber,
+    this.driveDisplayLabel,
+  });
+
+  final String drivePath;
+  final String? driveDisplayLabel;
+  final DeviceProfile profile;
+  final SonicIrBackupSet backupSet;
+  final List<SonicIrBackupFile> filesToRestore;
+  final int? singleSlotNumber;
+  final List<String> overwrittenOrRemovedRootFiles;
+  final List<String> indexFilesToDelete;
+
+  bool get isSingleSlot => singleSlotNumber != null;
+
+  bool get willDeleteIndexFiles => indexFilesToDelete.isNotEmpty;
+}
+
+/// Outcome returned after a verbatim byte-for-byte restore from `_baffle_backup/`.
+class SonicIrRestoreResult {
+  const SonicIrRestoreResult({
+    required this.drivePath,
+    required this.backupLabel,
+    required this.restoredFiles,
+    required this.removedRootFiles,
+    required this.deletedIndexFiles,
+    required this.indexFileDeleted,
+    required this.restoredByteSizes,
+  });
+
+  final String drivePath;
+  final String backupLabel;
+  final List<String> restoredFiles;
+  final List<String> removedRootFiles;
+  final List<String> deletedIndexFiles;
+  final bool indexFileDeleted;
+  final Map<String, int> restoredByteSizes;
+}
+
 /// Represents a detected mounted USB volume or removable drive path.
 class DetectedDrive {
   const DetectedDrive({
@@ -2106,6 +2239,605 @@ class UsbDriveService {
       }
     }
     return trimmed;
+  }
+
+  /// Discovers backup sets stored inside `_baffle_backup/` on [drivePath],
+  /// supporting both desktop timestamped subdirectories
+  /// (`_baffle_backup/<YYYYMMDD_HHMMSS>/`) and Android SAF / legacy flat files
+  /// (`_baffle_backup/<YYYYMMDD_HHMMSS>_<filename>.wav`).
+  ///
+  /// Returns an empty list gracefully if `_baffle_backup/` does not exist or
+  /// contains no WAV files. Results are ordered newest first.
+  Future<List<SonicIrBackupSet>> listBackups({
+    required String drivePath,
+    DeviceProfile profile = DeviceProfile.sonicakeSonicIr,
+  }) async {
+    final normalizedPath = _normalizeDirectoryPath(drivePath);
+    if (SafBridge.isSafUri(normalizedPath)) {
+      return _listSafBackups(normalizedPath, profile: profile);
+    }
+
+    final driveDir = Directory(normalizedPath);
+    if (!await driveDir.exists()) {
+      throw FileSystemException(
+        'Drive directory does not exist.',
+        normalizedPath,
+      );
+    }
+
+    final backupRoot = Directory(_joinPath(normalizedPath, '_baffle_backup'));
+    if (!await backupRoot.exists()) {
+      return const <SonicIrBackupSet>[];
+    }
+
+    final sets = <SonicIrBackupSet>[];
+    final flatGrouped = <String, List<SonicIrBackupFile>>{};
+
+    await for (final entity
+        in backupRoot.list(recursive: false, followLinks: false)) {
+      final entryName = IrSlot.extractBaseName(entity.path);
+      if (entryName.isEmpty || entryName.startsWith('.')) {
+        continue;
+      }
+
+      if (entity is Directory) {
+        final files = <SonicIrBackupFile>[];
+        await for (final child
+            in entity.list(recursive: false, followLinks: false)) {
+          if (child is! File) continue;
+          final childName = IrSlot.extractBaseName(child.path);
+          if (childName.isEmpty ||
+              childName.startsWith('.') ||
+              !childName.toLowerCase().endsWith('.wav')) {
+            continue;
+          }
+          final length = await _safeFileLength(child) ?? 0;
+          files.add(
+            SonicIrBackupFile(
+              originalFileName: childName,
+              storedName: childName,
+              byteSize: length,
+              slotNumber: _parseSlotNumberFromFileName(childName, profile),
+              sourcePath: child.path,
+            ),
+          );
+        }
+        if (files.isEmpty) {
+          continue;
+        }
+        _sortBackupFiles(files);
+        final parsed = _parseBackupDirId(entryName);
+        sets.add(
+          SonicIrBackupSet(
+            id: entryName,
+            timestamp: parsed.timestamp,
+            displayLabel: parsed.label,
+            locationLabel: '_baffle_backup/$entryName/',
+            files: List<SonicIrBackupFile>.unmodifiable(files),
+            isFlat: false,
+          ),
+        );
+      } else if (entity is File && entryName.toLowerCase().endsWith('.wav')) {
+        final length = await _safeFileLength(entity) ?? 0;
+        final flatMatch = _flatBackupFilePattern.firstMatch(entryName);
+        final groupId = flatMatch != null ? flatMatch.group(1)! : 'ungrouped';
+        final originalName = flatMatch != null ? flatMatch.group(2)! : entryName;
+        flatGrouped.putIfAbsent(groupId, () => <SonicIrBackupFile>[]).add(
+              SonicIrBackupFile(
+                originalFileName: originalName,
+                storedName: entryName,
+                byteSize: length,
+                slotNumber: _parseSlotNumberFromFileName(originalName, profile),
+                sourcePath: entity.path,
+              ),
+            );
+      }
+    }
+
+    for (final entry in flatGrouped.entries) {
+      final files = entry.value;
+      _sortBackupFiles(files);
+      if (entry.key == 'ungrouped') {
+        sets.add(
+          SonicIrBackupSet(
+            id: 'ungrouped',
+            timestamp: null,
+            displayLabel: 'Legacy / Ungrouped',
+            locationLabel: '_baffle_backup/',
+            files: List<SonicIrBackupFile>.unmodifiable(files),
+            isFlat: true,
+          ),
+        );
+      } else {
+        final parsed = _parseBackupDirId(entry.key);
+        sets.add(
+          SonicIrBackupSet(
+            id: entry.key,
+            timestamp: parsed.timestamp,
+            displayLabel: parsed.label,
+            locationLabel: '_baffle_backup/',
+            files: List<SonicIrBackupFile>.unmodifiable(files),
+            isFlat: true,
+          ),
+        );
+      }
+    }
+
+    _sortBackupSetsNewestFirst(sets);
+    return List<SonicIrBackupSet>.unmodifiable(sets);
+  }
+
+  Future<List<SonicIrBackupSet>> _listSafBackups(
+    String treeUri, {
+    required DeviceProfile profile,
+  }) async {
+    final List<SafDocumentEntry> rootEntries;
+    try {
+      rootEntries = await _safBridge.listSafTreeChildren(treeUri);
+    } catch (e) {
+      throw FileSystemException(
+        'SAF USB drive is disconnected or permission was revoked ($e).',
+        treeUri,
+      );
+    }
+
+    SafDocumentEntry? backupDir;
+    for (final entry in rootEntries) {
+      if (entry.isDirectory && entry.name.toLowerCase() == '_baffle_backup') {
+        backupDir = entry;
+        break;
+      }
+    }
+    if (backupDir == null) {
+      return const <SonicIrBackupSet>[];
+    }
+
+    final backupChildren = await _safBridge.listSafDirectoryChildren(
+      treeUri,
+      backupDir.documentId,
+    );
+
+    final sets = <SonicIrBackupSet>[];
+    final flatGrouped = <String, List<SonicIrBackupFile>>{};
+
+    for (final entry in backupChildren) {
+      if (entry.name.isEmpty || entry.name.startsWith('.')) {
+        continue;
+      }
+      if (entry.isDirectory) {
+        final subEntries = await _safBridge.listSafDirectoryChildren(
+          treeUri,
+          entry.documentId,
+        );
+        final files = <SonicIrBackupFile>[];
+        for (final sub in subEntries) {
+          if (sub.isDirectory ||
+              sub.name.isEmpty ||
+              sub.name.startsWith('.') ||
+              !sub.name.toLowerCase().endsWith('.wav')) {
+            continue;
+          }
+          files.add(
+            SonicIrBackupFile(
+              originalFileName: sub.name,
+              storedName: sub.name,
+              byteSize: sub.size,
+              slotNumber: _parseSlotNumberFromFileName(sub.name, profile),
+              safDocumentId: sub.documentId,
+            ),
+          );
+        }
+        if (files.isEmpty) continue;
+        _sortBackupFiles(files);
+        final parsed = _parseBackupDirId(entry.name);
+        sets.add(
+          SonicIrBackupSet(
+            id: entry.name,
+            timestamp: parsed.timestamp,
+            displayLabel: parsed.label,
+            locationLabel: '_baffle_backup/${entry.name}/',
+            files: List<SonicIrBackupFile>.unmodifiable(files),
+            isFlat: false,
+          ),
+        );
+      } else if (entry.name.toLowerCase().endsWith('.wav')) {
+        final flatMatch = _flatBackupFilePattern.firstMatch(entry.name);
+        final groupId = flatMatch != null ? flatMatch.group(1)! : 'ungrouped';
+        final originalName = flatMatch != null ? flatMatch.group(2)! : entry.name;
+        flatGrouped.putIfAbsent(groupId, () => <SonicIrBackupFile>[]).add(
+              SonicIrBackupFile(
+                originalFileName: originalName,
+                storedName: entry.name,
+                byteSize: entry.size,
+                slotNumber: _parseSlotNumberFromFileName(originalName, profile),
+                safDocumentId: entry.documentId,
+              ),
+            );
+      }
+    }
+
+    for (final entry in flatGrouped.entries) {
+      final files = entry.value;
+      _sortBackupFiles(files);
+      if (entry.key == 'ungrouped') {
+        sets.add(
+          SonicIrBackupSet(
+            id: 'ungrouped',
+            timestamp: null,
+            displayLabel: 'Legacy / Ungrouped',
+            locationLabel: '_baffle_backup/',
+            files: List<SonicIrBackupFile>.unmodifiable(files),
+            isFlat: true,
+          ),
+        );
+      } else {
+        final parsed = _parseBackupDirId(entry.key);
+        sets.add(
+          SonicIrBackupSet(
+            id: entry.key,
+            timestamp: parsed.timestamp,
+            displayLabel: parsed.label,
+            locationLabel: '_baffle_backup/',
+            files: List<SonicIrBackupFile>.unmodifiable(files),
+            isFlat: true,
+          ),
+        );
+      }
+    }
+
+    _sortBackupSetsNewestFirst(sets);
+    return List<SonicIrBackupSet>.unmodifiable(sets);
+  }
+
+  /// Builds a dry-run [SonicIrRestorePreview] without modifying any files on
+  /// the drive or inside `_baffle_backup/`.
+  Future<SonicIrRestorePreview> previewRestore({
+    required String drivePath,
+    required SonicIrBackupSet backupSet,
+    int? singleSlotNumber,
+    DeviceProfile profile = DeviceProfile.sonicakeSonicIr,
+    String? driveDisplayLabel,
+  }) async {
+    final normalizedPath = _normalizeDirectoryPath(drivePath);
+    final filesToRestore = singleSlotNumber == null
+        ? List<SonicIrBackupFile>.from(backupSet.files)
+        : backupSet.files
+            .where((f) => f.slotNumber == singleSlotNumber)
+            .toList();
+
+    if (filesToRestore.isEmpty) {
+      throw ArgumentError(
+        singleSlotNumber != null
+            ? 'Backup "${backupSet.displayLabel}" contains no file for slot '
+                '${singleSlotNumber.toString().padLeft(2, '0')}.'
+            : 'Backup "${backupSet.displayLabel}" contains no WAV files to restore.',
+      );
+    }
+
+    final rootWavNames = <String>[];
+    final indexFiles = <String>[];
+    if (SafBridge.isSafUri(normalizedPath)) {
+      final List<SafDocumentEntry> entries;
+      try {
+        entries = await _safBridge.listSafTreeChildren(normalizedPath);
+      } catch (e) {
+        throw FileSystemException(
+          'SAF USB drive is disconnected or permission was revoked ($e).',
+          normalizedPath,
+        );
+      }
+      for (final entry in entries) {
+        if (entry.isDirectory ||
+            entry.name.isEmpty ||
+            isIgnoredSystemEntry(entry.name)) {
+          continue;
+        }
+        if (isIndexCacheFile(entry.name, profile)) {
+          indexFiles.add(entry.name);
+        } else if (entry.name.toLowerCase().endsWith('.wav')) {
+          rootWavNames.add(entry.name);
+        }
+      }
+    } else {
+      final dir = Directory(normalizedPath);
+      if (!await dir.exists()) {
+        throw FileSystemException(
+          'Drive directory does not exist.',
+          normalizedPath,
+        );
+      }
+      await for (final entity
+          in dir.list(recursive: false, followLinks: false)) {
+        if (entity is! File) continue;
+        final name = IrSlot.extractBaseName(entity.path);
+        if (name.isEmpty || isIgnoredSystemEntry(name)) continue;
+        if (isIndexCacheFile(name, profile)) {
+          indexFiles.add(name);
+        } else if (name.toLowerCase().endsWith('.wav')) {
+          rootWavNames.add(name);
+        }
+      }
+    }
+
+    final targetSlots = filesToRestore
+        .map((f) => f.slotNumber)
+        .whereType<int>()
+        .toSet();
+    final targetNamesLower = filesToRestore
+        .map((f) => f.originalFileName.toLowerCase())
+        .toSet();
+
+    final conflicting = <String>[];
+    for (final wavName in rootWavNames) {
+      final slotNum = _parseSlotNumberFromFileName(wavName, profile);
+      final nameMatches = targetNamesLower.contains(wavName.toLowerCase());
+      final slotMatches = slotNum != null && targetSlots.contains(slotNum);
+      if (nameMatches || slotMatches) {
+        conflicting.add(wavName);
+      }
+    }
+
+    conflicting.sort((a, b) {
+      final ci = a.toLowerCase().compareTo(b.toLowerCase());
+      return ci != 0 ? ci : a.compareTo(b);
+    });
+    indexFiles.sort((a, b) {
+      final ci = a.toLowerCase().compareTo(b.toLowerCase());
+      return ci != 0 ? ci : a.compareTo(b);
+    });
+
+    return SonicIrRestorePreview(
+      drivePath: normalizedPath,
+      driveDisplayLabel: driveDisplayLabel,
+      profile: profile,
+      backupSet: backupSet,
+      filesToRestore: List<SonicIrBackupFile>.unmodifiable(filesToRestore),
+      singleSlotNumber: singleSlotNumber,
+      overwrittenOrRemovedRootFiles: List<String>.unmodifiable(conflicting),
+      indexFilesToDelete: List<String>.unmodifiable(indexFiles),
+    );
+  }
+
+  /// Restores WAV files from `_baffle_backup/` verbatim (byte-for-byte — NO DSP,
+  /// resampling, or normalization) without modifying, deleting, or recursively
+  /// copying into `_baffle_backup/`, then deletes `FILELIST` cache files so the
+  /// SonicIR rebuilds its index on reboot.
+  Future<SonicIrRestoreResult> restoreFromBackup({
+    required String drivePath,
+    required SonicIrBackupSet backupSet,
+    int? singleSlotNumber,
+    DeviceProfile profile = DeviceProfile.sonicakeSonicIr,
+    void Function(String message, double progress)? onProgress,
+  }) async {
+    final preview = await previewRestore(
+      drivePath: drivePath,
+      backupSet: backupSet,
+      singleSlotNumber: singleSlotNumber,
+      profile: profile,
+    );
+    final normalizedPath = preview.drivePath;
+    final isSaf = SafBridge.isSafUri(normalizedPath);
+
+    try {
+      // Phase 1: Read all backup WAV bytes verbatim into memory BEFORE touching
+      // any root files on the drive.
+      onProgress?.call('Reading backup WAV files...', 0.15);
+      final payloads = <String, Uint8List>{};
+      final restoredByteSizes = <String, int>{};
+      for (final file in preview.filesToRestore) {
+        final Uint8List rawBytes;
+        if (isSaf) {
+          final docId = file.safDocumentId;
+          if (docId == null || docId.isEmpty) {
+            throw StateError(
+              'Missing SAF document ID for backup file "${file.storedName}".',
+            );
+          }
+          rawBytes = await _safBridge.readSafDocumentBytes(normalizedPath, docId);
+        } else {
+          final srcPath = file.sourcePath;
+          if (srcPath == null || srcPath.isEmpty) {
+            throw StateError(
+              'Missing file path for backup file "${file.storedName}".',
+            );
+          }
+          final srcFile = File(srcPath);
+          if (!await srcFile.exists()) {
+            throw FileSystemException(
+              'Backup file missing during restore.',
+              srcPath,
+            );
+          }
+          rawBytes = await srcFile.readAsBytes();
+        }
+        payloads[file.originalFileName] = rawBytes;
+        restoredByteSizes[file.originalFileName] = rawBytes.length;
+      }
+
+      // Phase 2: Remove conflicting root WAV files (never touches _baffle_backup/).
+      onProgress?.call('Removing conflicting slot files...', 0.45);
+      final removedRootFiles = <String>[];
+      if (isSaf) {
+        final rootEntries = await _safBridge.listSafTreeChildren(normalizedPath);
+        final docByExactName = <String, SafDocumentEntry>{};
+        for (final entry in rootEntries) {
+          if (!entry.isDirectory) {
+            docByExactName[entry.name] = entry;
+          }
+        }
+        for (final fileName in preview.overwrittenOrRemovedRootFiles) {
+          final entry = docByExactName[fileName];
+          if (entry != null) {
+            final deleted = await _safBridge.deleteSafDocument(
+              normalizedPath,
+              entry.documentId,
+            );
+            if (deleted) {
+              removedRootFiles.add(fileName);
+            }
+          }
+        }
+      } else {
+        for (final fileName in preview.overwrittenOrRemovedRootFiles) {
+          final targetFile = File(_joinPath(normalizedPath, fileName));
+          if (await targetFile.exists()) {
+            await targetFile.delete();
+            removedRootFiles.add(fileName);
+          }
+        }
+      }
+
+      // Phase 3: Write backup WAV bytes verbatim to drive root.
+      onProgress?.call('Restoring WAV files byte-for-byte...', 0.7);
+      final restoredFiles = <String>[];
+      for (final file in preview.filesToRestore) {
+        final bytes = payloads[file.originalFileName]!;
+        if (isSaf) {
+          await _safBridge.writeSafDocumentBytes(
+            normalizedPath,
+            fileName: file.originalFileName,
+            mimeType: 'audio/wav',
+            bytes: bytes,
+          );
+        } else {
+          final destFile = File(_joinPath(normalizedPath, file.originalFileName));
+          await destFile.writeAsBytes(bytes, flush: true);
+        }
+        restoredFiles.add(file.originalFileName);
+      }
+
+      // Phase 4: Delete FILELIST / index cache files so pedal re-indexes.
+      onProgress?.call('Clearing pedal index cache...', 0.9);
+      final deletedIndexFiles = <String>[];
+      if (isSaf) {
+        final rootEntries = await _safBridge.listSafTreeChildren(normalizedPath);
+        final docByExactName = <String, SafDocumentEntry>{};
+        for (final entry in rootEntries) {
+          if (!entry.isDirectory) {
+            docByExactName[entry.name] = entry;
+          }
+        }
+        for (final indexName in preview.indexFilesToDelete) {
+          final entry = docByExactName[indexName];
+          if (entry != null) {
+            final deleted = await _safBridge.deleteSafDocument(
+              normalizedPath,
+              entry.documentId,
+            );
+            if (deleted) {
+              deletedIndexFiles.add(indexName);
+            }
+          }
+        }
+      } else {
+        for (final indexName in preview.indexFilesToDelete) {
+          final indexFile = File(_joinPath(normalizedPath, indexName));
+          if (await indexFile.exists()) {
+            await indexFile.delete();
+            deletedIndexFiles.add(indexName);
+          }
+        }
+      }
+
+      onProgress?.call('Restore complete.', 1.0);
+      _logger.info(
+        LogCategory.sync,
+        'Restored ${restoredFiles.length} file(s) verbatim from backup '
+        '"${backupSet.displayLabel}" (${backupSet.locationLabel}) on "$normalizedPath"'
+        '${singleSlotNumber != null ? ' [slot ${singleSlotNumber.toString().padLeft(2, '0')}]' : ''}'
+        '${removedRootFiles.isNotEmpty ? '; replaced/removed: ${removedRootFiles.join(', ')}' : ''}'
+        '${deletedIndexFiles.isNotEmpty ? '; deleted ${deletedIndexFiles.join(', ')}' : '; no FILELIST present'}.',
+      );
+
+      return SonicIrRestoreResult(
+        drivePath: normalizedPath,
+        backupLabel: backupSet.displayLabel,
+        restoredFiles: List<String>.unmodifiable(restoredFiles),
+        removedRootFiles: List<String>.unmodifiable(removedRootFiles),
+        deletedIndexFiles: List<String>.unmodifiable(deletedIndexFiles),
+        indexFileDeleted: deletedIndexFiles.isNotEmpty,
+        restoredByteSizes: Map<String, int>.unmodifiable(restoredByteSizes),
+      );
+    } catch (e) {
+      _logger.error(
+        LogCategory.sync,
+        'Restore from backup "${backupSet.displayLabel}" failed on "$normalizedPath": $e',
+      );
+      rethrow;
+    }
+  }
+
+  static final RegExp _backupTimestampDirPattern = RegExp(
+    r'^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(\d+))?$',
+  );
+
+  static final RegExp _flatBackupFilePattern = RegExp(
+    r'^(\d{8}_\d{6})_(.+\.wav)$',
+    caseSensitive: false,
+  );
+
+  static int? _parseSlotNumberFromFileName(
+    String fileName,
+    DeviceProfile profile,
+  ) {
+    final match = _slotPrefixWavPattern.firstMatch(fileName);
+    if (match == null) return null;
+    final slotNum = int.tryParse(match.group(1)!);
+    final display = match.group(2)!.trim();
+    if (slotNum == null ||
+        slotNum < 1 ||
+        slotNum > profile.slotCount ||
+        display.isEmpty) {
+      return null;
+    }
+    return slotNum;
+  }
+
+  static ({DateTime? timestamp, String label}) _parseBackupDirId(String rawId) {
+    final match = _backupTimestampDirPattern.firstMatch(rawId);
+    if (match == null) {
+      return (timestamp: null, label: rawId);
+    }
+    final year = int.parse(match.group(1)!);
+    final month = int.parse(match.group(2)!);
+    final day = int.parse(match.group(3)!);
+    final hour = int.parse(match.group(4)!);
+    final minute = int.parse(match.group(5)!);
+    final second = int.parse(match.group(6)!);
+    final suffix = match.group(7);
+    final dt = DateTime(year, month, day, hour, minute, second);
+    final formatted =
+        '${match.group(1)}-${match.group(2)}-${match.group(3)} '
+        '${match.group(4)}:${match.group(5)}:${match.group(6)}'
+        '${suffix != null ? ' (#$suffix)' : ''}';
+    return (timestamp: dt, label: formatted);
+  }
+
+  static void _sortBackupFiles(List<SonicIrBackupFile> files) {
+    files.sort((a, b) {
+      final slotA = a.slotNumber ?? 999;
+      final slotB = b.slotNumber ?? 999;
+      final slotCmp = slotA.compareTo(slotB);
+      if (slotCmp != 0) return slotCmp;
+      final ci = a.originalFileName
+          .toLowerCase()
+          .compareTo(b.originalFileName.toLowerCase());
+      return ci != 0 ? ci : a.originalFileName.compareTo(b.originalFileName);
+    });
+  }
+
+  static void _sortBackupSetsNewestFirst(List<SonicIrBackupSet> sets) {
+    sets.sort((a, b) {
+      if (a.timestamp != null && b.timestamp != null) {
+        final tsCmp = b.timestamp!.compareTo(a.timestamp!);
+        if (tsCmp != 0) return tsCmp;
+      } else if (a.timestamp != null) {
+        return -1;
+      } else if (b.timestamp != null) {
+        return 1;
+      }
+      return b.id.compareTo(a.id);
+    });
   }
 
   /// Reads raw bytes for a root file [fileName] on [drivePath] (supporting both

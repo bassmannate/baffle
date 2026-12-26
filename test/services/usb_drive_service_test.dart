@@ -477,6 +477,106 @@ tmpfs /run/media/nreynolds/temp tmpfs rw 0 0
         '/media/user/A_USB',
       ]);
     });
+
+    test('listBackups handles missing/empty _baffle_backup/ and orders timestamped & flat backups newest first', () async {
+      // Missing _baffle_backup/
+      expect(await service.listBackups(drivePath: driveDir.path), isEmpty);
+
+      // Empty _baffle_backup/
+      final backupRoot =
+          await Directory('${driveDir.path}/_baffle_backup').create();
+      expect(await service.listBackups(drivePath: driveDir.path), isEmpty);
+
+      // Seed older, newer, suffix collision, and legacy flat WAV
+      final older = await Directory('${backupRoot.path}/20250310_081500').create();
+      final newer = await Directory('${backupRoot.path}/20261220_190000').create();
+      final newerSuffix =
+          await Directory('${backupRoot.path}/20261220_190000_1').create();
+
+      await File('${older.path}/01 Old.wav').writeAsBytes(_encodeSonicIrWav());
+      await File('${newer.path}/02 Mid.wav').writeAsBytes(_encodeSonicIrWav());
+      await File('${newer.path}/01 First.wav').writeAsBytes(_encodeSonicIrWav());
+      await File('${newer.path}/notes.txt').writeAsString('ignore me');
+      await File('${newerSuffix.path}/03 Third.wav').writeAsBytes(_encodeSonicIrWav());
+      await File('${backupRoot.path}/StrayLegacy.wav').writeAsBytes(_encodeSonicIrWav());
+
+      final sets = await service.listBackups(drivePath: driveDir.path);
+      expect(sets.length, 4);
+      expect(sets[0].id, '20261220_190000_1');
+      expect(sets[1].id, '20261220_190000');
+      expect(sets[1].files.map((f) => f.originalFileName).toList(), <String>[
+        '01 First.wav',
+        '02 Mid.wav',
+      ]);
+      expect(sets[1].slotSummary, '2 files · Slots 01, 02');
+      expect(sets[2].id, '20250310_081500');
+      expect(sets[3].id, 'ungrouped');
+    });
+
+    test('restoreFromBackup copies WAV bytes verbatim, supports single-slot restore, deletes FILELIST, and leaves _baffle_backup/ intact', () async {
+      // Create backup with deliberate non-DSP sentinel bytes so we prove byte-for-byte copy.
+      final backupRoot =
+          await Directory('${driveDir.path}/_baffle_backup').create();
+      final snapDir = await Directory('${backupRoot.path}/20261225_120000').create();
+      final sentinelBytes1 = Uint8List.fromList(<int>[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3]);
+      final sentinelBytes2 = _encodeSonicIrWav(markerValue: 0.77);
+      await File('${snapDir.path}/01 OrigOne.wav').writeAsBytes(sentinelBytes1);
+      await File('${snapDir.path}/02 OrigTwo.wav').writeAsBytes(sentinelBytes2);
+
+      // Current drive has different slot 01, different slot 02, untouched slot 03, and FILELIST.
+      await File('${driveDir.path}/01 CurrentOne.wav')
+          .writeAsBytes(_encodeSonicIrWav(markerValue: 0.1));
+      await File('${driveDir.path}/02 CurrentTwo.wav')
+          .writeAsBytes(_encodeSonicIrWav(markerValue: 0.2));
+      final slot3Bytes = _encodeSonicIrWav(markerValue: 0.3);
+      await File('${driveDir.path}/03 KeepMe.wav').writeAsBytes(slot3Bytes);
+      await File('${driveDir.path}/FILELIST').writeAsString('CACHE');
+
+      final backups = await service.listBackups(drivePath: driveDir.path);
+      expect(backups.length, 1);
+
+      // 1. Single-slot restore of slot 2 only.
+      final singlePreview = await service.previewRestore(
+        drivePath: driveDir.path,
+        backupSet: backups.first,
+        singleSlotNumber: 2,
+      );
+      expect(singlePreview.isSingleSlot, isTrue);
+      expect(singlePreview.overwrittenOrRemovedRootFiles, <String>['02 CurrentTwo.wav']);
+      expect(singlePreview.indexFilesToDelete, <String>['FILELIST']);
+
+      final singleResult = await service.restoreFromBackup(
+        drivePath: driveDir.path,
+        backupSet: backups.first,
+        singleSlotNumber: 2,
+      );
+      expect(singleResult.restoredFiles, <String>['02 OrigTwo.wav']);
+      expect(singleResult.indexFileDeleted, isTrue);
+      expect(File('${driveDir.path}/02 CurrentTwo.wav').existsSync(), isFalse);
+      expect(File('${driveDir.path}/02 OrigTwo.wav').readAsBytesSync(), sentinelBytes2);
+      expect(File('${driveDir.path}/01 CurrentOne.wav').existsSync(), isTrue);
+      expect(File('${driveDir.path}/03 KeepMe.wav').readAsBytesSync(), slot3Bytes);
+      expect(File('${driveDir.path}/FILELIST').existsSync(), isFalse);
+
+      // 2. Full restore verbatim (including non-WAV sentinel bytes in slot 01).
+      await File('${driveDir.path}/FILELIST.BIN').writeAsString('CACHE2');
+      final fullResult = await service.restoreFromBackup(
+        drivePath: driveDir.path,
+        backupSet: backups.first,
+      );
+      expect(fullResult.restoredFiles, <String>['01 OrigOne.wav', '02 OrigTwo.wav']);
+      expect(fullResult.deletedIndexFiles, <String>['FILELIST.BIN']);
+      expect(File('${driveDir.path}/01 CurrentOne.wav').existsSync(), isFalse);
+      expect(File('${driveDir.path}/01 OrigOne.wav').readAsBytesSync(), sentinelBytes1);
+      expect(File('${driveDir.path}/02 OrigTwo.wav').readAsBytesSync(), sentinelBytes2);
+      expect(File('${driveDir.path}/03 KeepMe.wav').readAsBytesSync(), slot3Bytes);
+      expect(File('${driveDir.path}/FILELIST.BIN').existsSync(), isFalse);
+
+      // Verify _baffle_backup/ is untouched and not recursively nested.
+      expect(backupRoot.listSync().length, 1);
+      expect(File('${snapDir.path}/01 OrigOne.wav').readAsBytesSync(), sentinelBytes1);
+      expect(File('${snapDir.path}/02 OrigTwo.wav').readAsBytesSync(), sentinelBytes2);
+    });
   });
 }
 

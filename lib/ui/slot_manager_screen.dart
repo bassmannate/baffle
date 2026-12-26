@@ -25,6 +25,7 @@ import 'about_dialog.dart';
 import 'device_conflict_dialog.dart';
 import 'mvave_manager_view.dart';
 import 'rig_bank_dialog.dart';
+import 'sonicir_restore_dialog.dart';
 import 'sync_preview_dialog.dart';
 import 'widgets/dsp_control_bar.dart';
 import 'widgets/ir_waveform_preview.dart';
@@ -142,13 +143,15 @@ class _SlotManagerScreenState extends State<SlotManagerScreen>
   bool _isScanning = false;
   bool _isPreparingSync = false;
   bool _isSyncing = false;
+  bool _isRestoring = false;
   String? _syncProgressMessage;
   double? _syncProgressValue;
   String? _statusBannerMessage;
   String? _errorBannerMessage;
   SyncResult? _lastSyncResult;
 
-  bool get _isBusy => _isScanning || _isPreparingSync || _isSyncing;
+  bool get _isBusy =>
+      _isScanning || _isPreparingSync || _isSyncing || _isRestoring;
 
   bool get _hasSonicIrUnsavedEdits =>
       _hasClearedOnPedalSlot ||
@@ -1733,6 +1736,172 @@ class _SlotManagerScreenState extends State<SlotManagerScreen>
     return null;
   }
 
+  Future<void> _openSonicIrRestoreFlow() async {
+    final drivePath = _pathController.text.trim();
+    // Clear stale feedback banners immediately when starting a restore.
+    setState(() {
+      _statusBannerMessage = null;
+      _errorBannerMessage = null;
+      _lastSyncResult = null;
+    });
+
+    if (drivePath.isEmpty) {
+      setState(() {
+        _errorBannerMessage =
+            'Select or enter a SonicIR USB drive folder path before restoring.';
+      });
+      return;
+    }
+
+    setState(() {
+      _isRestoring = true;
+      _syncProgressMessage = 'Scanning _baffle_backup/...';
+      _syncProgressValue = null;
+    });
+
+    final List<SonicIrBackupSet> backups;
+    try {
+      backups = await _driveService.listBackups(
+        drivePath: drivePath,
+        profile: _selectedProfile,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isRestoring = false;
+        _syncProgressMessage = null;
+        _syncProgressValue = null;
+        _errorBannerMessage = 'Could not read _baffle_backup/: $e';
+      });
+      return;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _isRestoring = false;
+      _syncProgressMessage = null;
+      _syncProgressValue = null;
+    });
+
+    final driveLabel = _resolveDriveDisplayLabel(drivePath) ?? drivePath;
+    final selection = await showDialog<SonicIrRestoreSelection>(
+      context: context,
+      builder: (dialogContext) => SonicIrRestorePickerDialog(
+        backups: backups,
+        driveLabel: driveLabel,
+      ),
+    );
+    if (!mounted || selection == null) {
+      return;
+    }
+
+    setState(() {
+      _isRestoring = true;
+      _syncProgressMessage = 'Preparing restore preview...';
+      _syncProgressValue = null;
+    });
+
+    final SonicIrRestorePreview preview;
+    try {
+      preview = await _driveService.previewRestore(
+        drivePath: drivePath,
+        backupSet: selection.backupSet,
+        singleSlotNumber: selection.singleSlotNumber,
+        profile: _selectedProfile,
+        driveDisplayLabel: _resolveDriveDisplayLabel(drivePath),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isRestoring = false;
+        _syncProgressMessage = null;
+        _syncProgressValue = null;
+        _errorBannerMessage = 'Could not prepare restore preview: $e';
+      });
+      return;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _isRestoring = false;
+      _syncProgressMessage = null;
+      _syncProgressValue = null;
+    });
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => SonicIrRestoreConfirmDialog(preview: preview),
+    );
+    if (!mounted || confirmed != true) {
+      _logger.info(
+        LogCategory.sync,
+        'Restore from "${selection.backupSet.displayLabel}" cancelled by user.',
+      );
+      return;
+    }
+
+    setState(() {
+      _isRestoring = true;
+      _syncProgressMessage = 'Restoring from _baffle_backup/...';
+      _syncProgressValue = 0.05;
+      _statusBannerMessage = null;
+      _errorBannerMessage = null;
+      _lastSyncResult = null;
+    });
+
+    try {
+      final result = await _driveService.restoreFromBackup(
+        drivePath: drivePath,
+        backupSet: selection.backupSet,
+        singleSlotNumber: selection.singleSlotNumber,
+        profile: _selectedProfile,
+        onProgress: (message, progress) {
+          if (!mounted) return;
+          setState(() {
+            _syncProgressMessage = message;
+            _syncProgressValue = progress;
+          });
+        },
+      );
+
+      final refreshedScan = await _driveService.scanDrive(
+        drivePath,
+        profile: _selectedProfile,
+      );
+
+      if (!mounted) return;
+      final indexNote = result.indexFileDeleted
+          ? 'Deleted ${result.deletedIndexFiles.join(', ')}'
+          : 'No FILELIST present';
+      setState(() {
+        _slots = refreshedScan.slots;
+        _ensurePreferredSlotSelection(preferActiveIfCurrentEmpty: true);
+        _displacedRootWavs = refreshedScan.displacedRootWavs;
+        _corruptFiles = refreshedScan.corruptFiles;
+        _foundIndexFiles = refreshedScan.foundIndexFiles;
+        _hasClearedOnPedalSlot = false;
+        _statusBannerMessage =
+            'Restored ${result.restoredFiles.length} file(s) from '
+            '"${result.backupLabel}" · $indexNote · '
+            'Safely eject USB drive before restarting your SonicIR.';
+      });
+      _refreshSelectedSlotWaveform(forceReload: true);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorBannerMessage = 'Restore failed: $e';
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isRestoring = false;
+          _syncProgressMessage = null;
+          _syncProgressValue = null;
+        });
+      }
+    }
+  }
+
   Future<void> _syncToPedal() async {
     final drivePath = _pathController.text.trim();
     if (drivePath.isEmpty) {
@@ -2157,15 +2326,15 @@ class _SlotManagerScreenState extends State<SlotManagerScreen>
                 )
               else
                 topControls,
-              if (_isSyncing && _syncProgressValue != null)
+              if ((_isSyncing || _isRestoring) && _syncProgressValue != null)
                 LinearProgressIndicator(
                   value: _syncProgressValue,
                   minHeight: 3,
                 )
-              else if (_isScanning || _isPreparingSync)
+              else if (_isScanning || _isPreparingSync || _isRestoring)
                 const LinearProgressIndicator(minHeight: 3),
 
-              if (_isSyncing && _syncProgressMessage != null)
+              if ((_isSyncing || _isRestoring) && _syncProgressMessage != null)
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.symmetric(
@@ -2557,6 +2726,13 @@ class _SlotManagerScreenState extends State<SlotManagerScreen>
                 onPressed: _isBusy ? null : _scanDrive,
                 icon: const Icon(Icons.search, size: 17),
                 label: const Text('Scan Drive'),
+              ),
+
+              OutlinedButton.icon(
+                key: const ValueKey<String>('sonicir_restore_button'),
+                onPressed: _isBusy ? null : _openSonicIrRestoreFlow,
+                icon: const Icon(Icons.restore, size: 17),
+                label: const Text('Restore Backup...'),
               ),
 
               OutlinedButton.icon(

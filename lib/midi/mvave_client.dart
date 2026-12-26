@@ -1021,6 +1021,263 @@ class MvaveIrBoxClient {
     });
   }
 
+  /// Writes a live 40-byte EQ block preview (`0x1C00..0x1C27`) to the active
+  /// RAM working copy and applies `Refresh(2)`.
+  ///
+  /// When [eqOnRaw] is provided, also writes the 24-byte header (`0x0000`) built
+  /// from [baselinePreset] (preserving `name`, `cab_on` including `0xFF`, and
+  /// `"patch"` verbatim) and applies `Refresh(1)` because `eq_on` takes effect
+  /// on `Refresh(1)` rather than `Refresh(2)`.
+  ///
+  /// Strictly non-persistent: never writes to flash (`0xF0000000 + slot`).
+  /// Enforces the verified 32-slot backup gate BEFORE sending any MIDI frames.
+  Future<void> previewEqInWorkingCopy({
+    required int wireSlot,
+    required MvaveEqBlock eqBlock,
+    required MvavePresetBlock baselinePreset,
+    int? eqOnRaw,
+    MvaveBackupReceipt? backupReceipt,
+    MvaveBackupService? backupService,
+    bool verifyBackupOnDisk = false,
+  }) {
+    validateWireSlotIndex(wireSlot);
+    if (eqOnRaw != null && (eqOnRaw < 0 || eqOnRaw > 0xFF)) {
+      throw RangeError.range(eqOnRaw, 0, 0xFF, 'eqOnRaw');
+    }
+
+    return _serialized(() async {
+      await _assertBackupGateUnlocked(
+        backupReceipt: backupReceipt,
+        backupService: backupService,
+        verifyOnDisk: verifyBackupOnDisk,
+      );
+
+      final active = await _readActiveSlotUnlocked();
+      if (active.wireIndex != wireSlot) {
+        await _selectSlotUnlocked(wireSlot, verifyReadback: true);
+      }
+
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvavePresetLayout.eqOffset,
+        data: eqBlock.rawBytes,
+      );
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvaveAddress.refresh,
+        data: Uint8List.fromList(const <int>[MvaveRefreshMode.eq]),
+      );
+
+      if (eqOnRaw != null) {
+        final rebuilt = baselinePreset.withEq(
+          eqBlock: eqBlock,
+          eqOnRaw: eqOnRaw,
+        );
+        await _writeChunkedUnlocked(
+          regionType: MvaveRegionType.usr,
+          baseAddress: MvavePresetLayout.headerOffset,
+          data: rebuilt.headerBytes,
+        );
+        await _writeChunkedUnlocked(
+          regionType: MvaveRegionType.usr,
+          baseAddress: MvaveAddress.refresh,
+          data: Uint8List.fromList(const <int>[MvaveRefreshMode.ir]),
+        );
+      }
+    });
+  }
+
+  /// Persists the 40-byte EQ block (`0x1C00..0x1C27`) — and optional global
+  /// `eq_on` (`0x0012`) — to flash slot [wireSlot] (`0..31`) while preserving
+  /// ALL other preset bytes verbatim (including `0x1C15`, `cab_on` / `0xFF`,
+  /// `volume`, 6,144-byte IR payload, and `0xFF` padding).
+  ///
+  /// Enforces the verified 32-slot backup gate, applies `Refresh(2)` (plus
+  /// `Refresh(1)` if `eq_on` changed), persists via `Save`, and verifies all
+  /// regions via read-only raw-flash read-back.
+  Future<MvaveWriteResult> saveEqToSlot({
+    required int wireSlot,
+    required MvaveEqBlock eqBlock,
+    int? eqOnRaw,
+    MvavePresetBlock? baselinePreset,
+    MvaveBackupReceipt? backupReceipt,
+    MvaveBackupService? backupService,
+    MvaveWriteProgressCallback? onProgress,
+  }) {
+    validateWireSlotIndex(wireSlot);
+    if (eqOnRaw != null && (eqOnRaw < 0 || eqOnRaw > 0xFF)) {
+      throw RangeError.range(eqOnRaw, 0, 0xFF, 'eqOnRaw');
+    }
+
+    return _serialized(() async {
+      final stopwatch = Stopwatch()..start();
+      await _assertBackupGateUnlocked(
+        backupReceipt: backupReceipt,
+        backupService: backupService,
+      );
+
+      final active = await _readActiveSlotUnlocked();
+      if (active.wireIndex != wireSlot) {
+        onProgress?.call(
+          MvaveWriteProgress(
+            stage: MvaveWriteStage.selectingSlot,
+            completedChunks: 0,
+            totalChunks: 0,
+            message: 'Selecting Slot ${formatDisplaySlot(wireSlot)}...',
+          ),
+        );
+        await _selectSlotUnlocked(wireSlot, verifyReadback: true);
+      }
+
+      final MvavePresetBlock baseline;
+      if (baselinePreset != null) {
+        baseline = baselinePreset;
+      } else {
+        onProgress?.call(
+          const MvaveWriteProgress(
+            stage: MvaveWriteStage.readingBaseline,
+            completedChunks: 0,
+            totalChunks: 0,
+            message: 'Reading current slot working copy...',
+          ),
+        );
+        final currentRaw = await _readWorkingCopyRangeUnlocked(
+          0,
+          MvavePresetLayout.presetLength,
+          chunkSize: readChunkSize,
+        );
+        baseline = MvavePresetBlock.parse(currentRaw, validateMagic: true);
+      }
+
+      final expected = baseline.withEq(
+        eqBlock: eqBlock,
+        eqOnRaw: eqOnRaw,
+      );
+      final eqOnChanged = expected.eqOnRaw != baseline.eqOnRaw;
+      final headerBytes = expected.headerBytes;
+      final eqBytes = expected.eqBytes;
+      final totalChunks = _countWriteChunks(headerBytes.length) +
+          _countWriteChunks(eqBytes.length);
+      int sentChunks = 0;
+
+      void reportChunk(int _) {
+        sentChunks++;
+        onProgress?.call(
+          MvaveWriteProgress(
+            stage: MvaveWriteStage.writingRam,
+            completedChunks: sentChunks,
+            totalChunks: totalChunks,
+            message: 'Writing EQ RAM ($sentChunks/$totalChunks chunks)...',
+          ),
+        );
+      }
+
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.writingRam,
+          completedChunks: 0,
+          totalChunks: totalChunks,
+          message: 'Writing EQ RAM (0/$totalChunks chunks)...',
+        ),
+      );
+
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvavePresetLayout.eqOffset,
+        data: eqBytes,
+        onChunkSent: reportChunk,
+      );
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvavePresetLayout.headerOffset,
+        data: headerBytes,
+        onChunkSent: reportChunk,
+      );
+
+      final refreshModes = <int>[
+        MvaveRefreshMode.eq,
+        if (eqOnChanged) MvaveRefreshMode.ir,
+      ];
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.refreshing,
+          completedChunks: sentChunks,
+          totalChunks: totalChunks,
+          message: eqOnChanged
+              ? 'Refreshing (modes 2 & 1)...'
+              : 'Refreshing (mode 2)...',
+        ),
+      );
+      for (final mode in refreshModes) {
+        await _writeChunkedUnlocked(
+          regionType: MvaveRegionType.usr,
+          baseAddress: MvaveAddress.refresh,
+          data: Uint8List.fromList(<int>[mode]),
+        );
+      }
+
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.savingToFlash,
+          completedChunks: sentChunks,
+          totalChunks: totalChunks,
+          message: 'Saving EQ to Slot ${formatDisplaySlot(wireSlot)} flash...',
+        ),
+      );
+      await _writeChunkedUnlocked(
+        regionType: MvaveRegionType.usr,
+        baseAddress: MvaveAddress.saveBase + wireSlot,
+        data: Uint8List.fromList(const <int>[0x00]),
+      );
+
+      if (saveSettleDelay > Duration.zero) {
+        await Future<void>.delayed(saveSettleDelay);
+      }
+
+      onProgress?.call(
+        MvaveWriteProgress(
+          stage: MvaveWriteStage.verifyingFlash,
+          completedChunks: sentChunks,
+          totalChunks: totalChunks,
+          message: 'Verifying EQ flash read-back...',
+        ),
+      );
+      final verification = await _verifyRawFlashSlotUnlocked(
+        wireSlot: wireSlot,
+        expected: expected,
+      );
+      stopwatch.stop();
+
+      if (verification.isVerified) {
+        _logger.info(
+          LogCategory.midi,
+          'Saved and verified EQ on M-Vave slot ${formatDisplaySlot(wireSlot)} '
+          '(wire $wireSlot, eq_on=0x${_hexByte(expected.eqOnRaw)}, '
+          'reserved=0x${_hexByte(expected.eq.reservedByte)}, '
+          'refresh=${refreshModes.join('+')}, '
+          '${stopwatch.elapsedMilliseconds} ms).',
+        );
+      } else {
+        _logger.error(
+          LogCategory.midi,
+          'Post-save EQ verification mismatch on M-Vave slot '
+          '${formatDisplaySlot(wireSlot)} (wire $wireSlot): '
+          '${verification.mismatches.map((m) => m.region).join(', ')} '
+          '(${stopwatch.elapsedMilliseconds} ms).',
+        );
+      }
+
+      return MvaveWriteResult(
+        wireSlot: wireSlot,
+        writtenPreset: expected,
+        verification: verification,
+        ramChunksWritten: sentChunks,
+        appliedRefreshModes: List<int>.unmodifiable(refreshModes),
+        elapsed: stopwatch.elapsed,
+      );
+    });
+  }
+
   /// Guarded low-level SysEx send helper enforcing [MvaveSafetyGuard] so even
   /// direct protocol calls cannot transmit forbidden frames or arbitrary SysEx.
   Future<MvaveFrame> sendValidatedSysEx(
@@ -1051,6 +1308,7 @@ class MvaveIrBoxClient {
   Future<void> _assertBackupGateUnlocked({
     MvaveBackupReceipt? backupReceipt,
     MvaveBackupService? backupService,
+    bool verifyOnDisk = true,
   }) async {
     final receipt = backupReceipt ?? _sessionBackupReceipt;
     if (receipt == null || !receipt.isValid) {
@@ -1071,6 +1329,10 @@ class MvaveIrBoxClient {
         'Refusing persistent M-Vave flash Save: backup receipt is for '
         '"${receipt.deviceName}", connected device is "$_lastQueriedDeviceName".',
       );
+    }
+
+    if (!verifyOnDisk) {
+      return;
     }
 
     final verifier = backupService ?? _backupService;
