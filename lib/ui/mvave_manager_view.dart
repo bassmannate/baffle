@@ -77,6 +77,13 @@ class MvaveManagerView extends StatefulWidget {
     this.fileDropService,
     this.wavPickerOverride,
     this.isAndroidOverride,
+    this.autoConnectPort,
+    this.autoConnectRequestId = 0,
+    this.externalDisconnectRequestId = 0,
+    this.onConnected,
+    this.onDisconnected,
+    this.onAutoConnectFailed,
+    this.onActivityChanged,
   });
 
   final MvaveTransportFactory? transportFactory;
@@ -90,6 +97,36 @@ class MvaveManagerView extends StatefulWidget {
   final FileDropService? fileDropService;
   final Future<String?> Function()? wavPickerOverride;
   final bool? isAndroidOverride;
+
+  /// Optional MIDI port to auto-connect (strictly read-only handshake + load).
+  final MidiPortInfo? autoConnectPort;
+
+  /// Monotonic counter incremented by the parent to request connecting
+  /// [autoConnectPort] on an already-mounted [MvaveManagerView].
+  final int autoConnectRequestId;
+
+  /// Monotonic counter incremented by the parent when an active M-Vave device
+  /// is unplugged externally.
+  final int externalDisconnectRequestId;
+
+  /// Invoked when a connection succeeds (manual or auto-connect).
+  final void Function(MidiPortInfo port)? onConnected;
+
+  /// Invoked on manual Disconnect, unexpected unplug, or external disconnect.
+  final void Function({
+    required bool isManual,
+    String? portId,
+    String? reason,
+  })? onDisconnected;
+
+  /// Invoked when an automatic connection attempt fails (e.g., busy port).
+  final void Function(MidiPortInfo port, String error)? onAutoConnectFailed;
+
+  /// Invoked whenever busy or unsaved-edit state transitions.
+  final void Function({
+    required bool isBusy,
+    required bool hasUnsavedEdits,
+  })? onActivityChanged;
 
   @override
   State<MvaveManagerView> createState() => _MvaveManagerViewState();
@@ -119,9 +156,13 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   bool _isInspectingSlot = false;
   bool _isBackingUp = false;
   bool _cancelBackupRequested = false;
+  bool _isPickingWav = false;
   bool _isStagingWav = false;
   bool _isWritingSlot = false;
   bool _isRestoringSlot = false;
+  bool? _lastReportedBusy;
+  bool? _lastReportedDirty;
+  int _lastHandledAutoConnectRequestId = -1;
 
   List<MidiPortInfo> _ports = const <MidiPortInfo>[];
   MidiPortInfo? _selectedPort;
@@ -174,9 +215,27 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isSwitchingSlot ||
       _isBackingUp ||
       _isRefreshingPorts ||
+      _isPickingWav ||
       _isStagingWav ||
       _isWritingSlot ||
       _isRestoringSlot;
+
+  bool get _hasUnsavedEdits =>
+      _stagedIr != null ||
+      _enableCabOptIn ||
+      (_inspectedPreset != null &&
+          _slotNameController.text != _inspectedPreset!.name);
+
+  void _reportActivityIfChanged() {
+    final busy = _isBusy;
+    final dirty = _hasUnsavedEdits;
+    if (_lastReportedBusy == busy && _lastReportedDirty == dirty) {
+      return;
+    }
+    _lastReportedBusy = busy;
+    _lastReportedDirty = dirty;
+    widget.onActivityChanged?.call(isBusy: busy, hasUnsavedEdits: dirty);
+  }
 
   @override
   void initState() {
@@ -243,9 +302,63 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     super.dispose();
   }
 
+  @override
+  void didUpdateWidget(covariant MvaveManagerView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.externalDisconnectRequestId !=
+        oldWidget.externalDisconnectRequestId) {
+      if (_isConnected || _isConnecting) {
+        unawaited(
+          _disconnect(
+            isManual: false,
+            reason: 'M-Vave IR Box disconnected.',
+          ),
+        );
+      }
+    } else if (widget.autoConnectRequestId != oldWidget.autoConnectRequestId &&
+        widget.autoConnectPort != null &&
+        widget.autoConnectRequestId != _lastHandledAutoConnectRequestId) {
+      _lastHandledAutoConnectRequestId = widget.autoConnectRequestId;
+      unawaited(
+        _connectToPort(widget.autoConnectPort!, isAutoConnect: true),
+      );
+    }
+  }
+
   Future<void> _initialize() async {
     await _resolveBackupBaseDir();
     await _refreshPorts();
+    final autoPort = widget.autoConnectPort;
+    if (mounted &&
+        autoPort != null &&
+        _lastHandledAutoConnectRequestId != widget.autoConnectRequestId) {
+      _lastHandledAutoConnectRequestId = widget.autoConnectRequestId;
+      await _connectToPort(autoPort, isAutoConnect: true);
+    }
+  }
+
+  Future<void> _connectToPort(
+    MidiPortInfo port, {
+    required bool isAutoConnect,
+  }) async {
+    if (!mounted) return;
+    if (_isConnected && _selectedPort?.id == port.id) {
+      return;
+    }
+    if (_isConnected) {
+      await _disconnect(isManual: false, emitCallback: false);
+    }
+    if (!mounted) return;
+    final hasPort = _ports.any((p) => p.id == port.id);
+    setState(() {
+      if (!hasPort) {
+        _ports = MvavePortMatcher.prioritizePorts(
+          <MidiPortInfo>[..._ports, port],
+        );
+      }
+      _selectedPort = _ports.firstWhere((p) => p.id == port.id);
+    });
+    await _connect(isAutoConnect: isAutoConnect);
   }
 
   Future<void> _resolveBackupBaseDir() async {
@@ -294,6 +407,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
 
   void _onUnexpectedDisconnect(String reason) {
     if (!mounted) return;
+    final disconnectedPortId = _selectedPort?.id;
     _inspectToken++;
     _client.clearSessionBackupReceipt();
     setState(() {
@@ -302,6 +416,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isSwitchingSlot = false;
       _isInspectingSlot = false;
       _isBackingUp = false;
+      _isPickingWav = false;
       _isStagingWav = false;
       _isWritingSlot = false;
       _isRestoringSlot = false;
@@ -318,6 +433,11 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _errorMessage = 'M-Vave IR Box disconnected: $reason';
       _statusMessage = null;
     });
+    widget.onDisconnected?.call(
+      isManual: false,
+      portId: disconnectedPortId,
+      reason: reason,
+    );
   }
 
   Future<void> _refreshPorts() async {
@@ -384,7 +504,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     }
   }
 
-  Future<void> _connect() async {
+  Future<void> _connect({bool isAutoConnect = false}) async {
     final port = _selectedPort;
     if (port == null || _isConnecting || _isConnected) {
       return;
@@ -400,6 +520,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     });
 
     try {
+      // Strictly read-only connect flow: open, query (0x11), read active slot
+      // (0x23), read name table (0x23), and inspect active slot raw flash (0x23).
       await _transport.open(inputPort: port, outputPort: port);
       final info = await _client.queryDevice();
       final active = await _client.readActiveSlot();
@@ -435,6 +557,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         _inspectError = null;
         _statusMessage = 'Connected to ${info.name} on ${port.name}.';
       });
+      widget.onConnected?.call(port);
 
       await _inspectSlot(active.wireIndex);
     } on MvaveMidiBridgeException catch (e) {
@@ -444,13 +567,20 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         _isConnected = false;
         _errorMessage = e.message;
       });
+      if (isAutoConnect) {
+        widget.onAutoConnectFailed?.call(port, e.message);
+      }
     } catch (e) {
       await _safeCloseTransport();
+      final msg = 'Failed to connect to M-Vave IR Box: $e';
       if (!mounted) return;
       setState(() {
         _isConnected = false;
-        _errorMessage = 'Failed to connect to M-Vave IR Box: $e';
+        _errorMessage = msg;
       });
+      if (isAutoConnect) {
+        widget.onAutoConnectFailed?.call(port, msg);
+      }
     } finally {
       if (mounted) {
         setState(() => _isConnecting = false);
@@ -458,7 +588,12 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     }
   }
 
-  Future<void> _disconnect() async {
+  Future<void> _disconnect({
+    bool isManual = true,
+    bool emitCallback = true,
+    String? reason,
+  }) async {
+    final disconnectedPortId = _selectedPort?.id;
     _inspectToken++;
     _cancelBackupRequested = true;
     await _safeCloseTransport();
@@ -469,6 +604,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isSwitchingSlot = false;
       _isInspectingSlot = false;
       _isBackingUp = false;
+      _isPickingWav = false;
       _isStagingWav = false;
       _isWritingSlot = false;
       _isRestoringSlot = false;
@@ -482,8 +618,15 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _inspectError = null;
       _verifiedFlashMessage = null;
       _lastMismatch = null;
-      _statusMessage = 'Disconnected from M-Vave IR Box.';
+      _statusMessage = reason ?? 'Disconnected from M-Vave IR Box.';
     });
+    if (emitCallback) {
+      widget.onDisconnected?.call(
+        isManual: isManual,
+        portId: disconnectedPortId,
+        reason: reason,
+      );
+    }
   }
 
   Future<void> _safeCloseTransport() async {
@@ -656,6 +799,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     }
 
     String? selectedPath;
+    _isPickingWav = true;
+    _reportActivityIfChanged();
     try {
       if (widget.wavPickerOverride != null) {
         selectedPath = await widget.wavPickerOverride!();
@@ -677,6 +822,9 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       if (!mounted) return;
       setState(() => _errorMessage = 'Could not open WAV picker: $e');
       return;
+    } finally {
+      _isPickingWav = false;
+      _reportActivityIfChanged();
     }
 
     if (!mounted || selectedPath == null || selectedPath.trim().isEmpty) {
@@ -1128,6 +1276,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
 
   @override
   Widget build(BuildContext context) {
+    _reportActivityIfChanged();
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
 
@@ -1414,8 +1563,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
             onPressed: _isBusy
                 ? null
                 : (_isConnected
-                    ? _disconnect
-                    : (_selectedPort != null ? _connect : null)),
+                    ? () => _disconnect(isManual: true)
+                    : (_selectedPort != null ? () => _connect() : null)),
             icon: Icon(
               _isConnected ? Icons.link_off : Icons.usb,
               size: 17,

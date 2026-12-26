@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import 'services/device_connection_coordinator.dart';
 import 'services/diagnostic_logger.dart';
 import 'services/file_drop_service.dart';
 import 'services/mvave_backup_service.dart';
@@ -30,6 +31,8 @@ class BaffleApp extends StatelessWidget {
     this.mvaveClientFactory,
     this.mvaveBackupService,
     this.mvaveBackupBaseDirectoryOverride,
+    this.midiPortEnumerator,
+    this.deviceCoordinator,
   });
 
   final UsbDriveService? driveService;
@@ -44,6 +47,8 @@ class BaffleApp extends StatelessWidget {
   final MvaveClientFactory? mvaveClientFactory;
   final MvaveBackupService? mvaveBackupService;
   final Directory? mvaveBackupBaseDirectoryOverride;
+  final MidiPortEnumerator? midiPortEnumerator;
+  final DeviceConnectionCoordinator? deviceCoordinator;
 
   @override
   Widget build(BuildContext context) {
@@ -86,6 +91,8 @@ class BaffleApp extends StatelessWidget {
         mvaveClientFactory: mvaveClientFactory,
         mvaveBackupService: mvaveBackupService,
         mvaveBackupBaseDirectoryOverride: mvaveBackupBaseDirectoryOverride,
+        midiPortEnumerator: midiPortEnumerator,
+        deviceCoordinator: deviceCoordinator,
       ),
     );
   }

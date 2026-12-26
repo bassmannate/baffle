@@ -44,12 +44,17 @@ class MidiPortInfo {
 }
 
 /// Hint matcher that identifies and prioritizes likely M-Vave IR Box USB-MIDI
-/// ports (`SINCO` on Linux ALSA, `USB-Midi` on Windows WinMM) while preserving
-/// all ports for explicit manual selection.
+/// ports (`SINCO` on Linux ALSA, `USB-Midi` on Windows WinMM, plus common
+/// `IR-Box` / `M-Vave` device names) while preserving all ports for explicit
+/// manual selection.
 abstract final class MvavePortMatcher {
   /// Case-insensitive substring hints ordered by specificity.
   static const List<String> defaultPortHints = <String>[
     'sinco',
+    'ir-box',
+    'ir box',
+    'm-vave',
+    'mvave',
     'usb-midi',
   ];
 
@@ -58,11 +63,15 @@ abstract final class MvavePortMatcher {
     return scorePortName(portName) > 0;
   }
 
-  /// Scores [portName] by match priority (`2` for `SINCO`, `1` for `USB-Midi`,
-  /// `0` for unrelated ports).
+  /// Scores [portName] by match priority (`2` for `SINCO`, `IR-Box`, `IR Box`,
+  /// `M-Vave`, or `MVAVE`; `1` for `USB-Midi`; `0` for unrelated ports).
   static int scorePortName(String portName) {
     final lower = portName.toLowerCase();
-    if (lower.contains('sinco')) {
+    if (lower.contains('sinco') ||
+        lower.contains('ir-box') ||
+        lower.contains('ir box') ||
+        lower.contains('m-vave') ||
+        lower.contains('mvave')) {
       return 2;
     }
     if (lower.contains('usb-midi')) {

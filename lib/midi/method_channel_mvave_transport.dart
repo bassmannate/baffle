@@ -186,39 +186,68 @@ class MethodChannelMvaveTransport implements MvaveMidiTransport {
     }
   }
 
+  /// Read-only port probe safe to call on a periodic hotplug timer without
+  /// installing or replacing the [MethodChannel] callback handler used by an
+  /// active [MethodChannelMvaveTransport] instance.
+  ///
+  /// Invokes `listPorts` directly (all native bridges return an empty list when
+  /// MIDI is unsupported), applies [timeout], and never calls
+  /// `setMethodCallHandler`, `openPort`, `closePort`, or `sendSysEx`.
+  static Future<List<MidiPortInfo>> probePorts({
+    MethodChannel channel = const MethodChannel(channelName),
+    Duration timeout = const Duration(milliseconds: 500),
+  }) async {
+    try {
+      final rawList = await channel
+          .invokeMethod<List<Object?>>('listPorts')
+          .timeout(timeout);
+      return _parsePortList(rawList);
+    } on MissingPluginException {
+      return const <MidiPortInfo>[];
+    } on PlatformException {
+      return const <MidiPortInfo>[];
+    } on TimeoutException {
+      return const <MidiPortInfo>[];
+    }
+  }
+
+  static List<MidiPortInfo> _parsePortList(List<Object?>? rawList) {
+    if (rawList == null) {
+      return const <MidiPortInfo>[];
+    }
+    final ports = <MidiPortInfo>[];
+    for (final item in rawList) {
+      if (item is! Map) {
+        continue;
+      }
+      final rawId = item['id'];
+      final rawName = item['name'];
+      if (rawId is! String || rawId.isEmpty) {
+        continue;
+      }
+      final name = rawName is String && rawName.trim().isNotEmpty
+          ? rawName.trim()
+          : rawId;
+      final isInput = item['isInput'] is bool ? item['isInput'] as bool : false;
+      final isOutput =
+          item['isOutput'] is bool ? item['isOutput'] as bool : false;
+      ports.add(
+        MidiPortInfo(
+          id: rawId,
+          name: name,
+          isInput: isInput,
+          isOutput: isOutput,
+        ),
+      );
+    }
+    return List<MidiPortInfo>.unmodifiable(ports);
+  }
+
   /// Enumerates all MIDI ports reported by the native bridge.
   Future<List<MidiPortInfo>> listPorts() async {
     try {
       final rawList = await _channel.invokeMethod<List<Object?>>('listPorts');
-      if (rawList == null) {
-        return const <MidiPortInfo>[];
-      }
-      final ports = <MidiPortInfo>[];
-      for (final item in rawList) {
-        if (item is! Map) {
-          continue;
-        }
-        final rawId = item['id'];
-        final rawName = item['name'];
-        if (rawId is! String || rawId.isEmpty) {
-          continue;
-        }
-        final name = rawName is String && rawName.trim().isNotEmpty
-            ? rawName.trim()
-            : rawId;
-        final isInput = item['isInput'] is bool ? item['isInput'] as bool : false;
-        final isOutput =
-            item['isOutput'] is bool ? item['isOutput'] as bool : false;
-        ports.add(
-          MidiPortInfo(
-            id: rawId,
-            name: name,
-            isInput: isInput,
-            isOutput: isOutput,
-          ),
-        );
-      }
-      return List<MidiPortInfo>.unmodifiable(ports);
+      return _parsePortList(rawList);
     } on MissingPluginException {
       return const <MidiPortInfo>[];
     } on PlatformException catch (e) {

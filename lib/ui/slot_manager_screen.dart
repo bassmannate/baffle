@@ -9,9 +9,12 @@ import '../dsp/ir_processor.dart';
 import '../dsp/resampler.dart';
 import '../dsp/wav_codec.dart';
 import '../dsp/waveform_preview.dart';
+import '../midi/method_channel_mvave_transport.dart';
+import '../midi/midi_transport.dart';
 import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
 import '../services/desktop_picker_service.dart';
+import '../services/device_connection_coordinator.dart';
 import '../services/diagnostic_logger.dart';
 import '../services/file_drop_service.dart';
 import '../services/mvave_backup_service.dart';
@@ -19,6 +22,7 @@ import '../services/rig_bank_service.dart';
 import '../services/saf_bridge.dart';
 import '../services/usb_drive_service.dart';
 import 'about_dialog.dart';
+import 'device_conflict_dialog.dart';
 import 'mvave_manager_view.dart';
 import 'rig_bank_dialog.dart';
 import 'sync_preview_dialog.dart';
@@ -46,6 +50,8 @@ class SlotManagerScreen extends StatefulWidget {
     this.mvaveClientFactory,
     this.mvaveBackupService,
     this.mvaveBackupBaseDirectoryOverride,
+    this.midiPortEnumerator,
+    this.deviceCoordinator,
   });
 
   final UsbDriveService? driveService;
@@ -60,23 +66,38 @@ class SlotManagerScreen extends StatefulWidget {
   final MvaveClientFactory? mvaveClientFactory;
   final MvaveBackupService? mvaveBackupService;
   final Directory? mvaveBackupBaseDirectoryOverride;
+  final MidiPortEnumerator? midiPortEnumerator;
+  final DeviceConnectionCoordinator? deviceCoordinator;
 
   @override
   State<SlotManagerScreen> createState() => _SlotManagerScreenState();
 }
 
-class _SlotManagerScreenState extends State<SlotManagerScreen> {
+class _SlotManagerScreenState extends State<SlotManagerScreen>
+    with WidgetsBindingObserver {
   static const Duration _drivePollInterval = Duration(seconds: 2);
 
   late final DiagnosticLogger _logger;
   late final UsbDriveService _driveService;
   late final RigBankService _rigBankService;
+  late final DeviceConnectionCoordinator _coordinator;
   late final DirectoryCheck _directoryCheck;
   late final TextEditingController _pathController;
   FileDropService? _fileDropService;
   StreamSubscription<List<String>>? _fileDropSubscription;
   bool _ownsFileDropService = false;
   bool _isHandlingDrop = false;
+  bool _isPickerActive = false;
+  bool _isAppActive = true;
+  bool _isConflictDialogOpen = false;
+  bool _didInitDeps = false;
+  bool _pendingManualRescan = false;
+  bool _hasClearedOnPedalSlot = false;
+  bool _mvaveIsBusy = false;
+  bool _mvaveHasUnsavedEdits = false;
+  MidiPortInfo? _mvaveAutoConnectPort;
+  int _mvaveAutoConnectRequestId = 0;
+  int _mvaveDisconnectRequestId = 0;
   Timer? _drivePollTimer;
 
   final GlobalKey _dspControlBarKey = GlobalKey();
@@ -129,13 +150,29 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
 
   bool get _isBusy => _isScanning || _isPreparingSync || _isSyncing;
 
+  bool get _hasSonicIrUnsavedEdits =>
+      _hasClearedOnPedalSlot ||
+      _slots.any(
+        (s) =>
+            s.status == SlotStatus.pendingConvert ||
+            s.status == SlotStatus.renamed,
+      );
+
   bool get _isAndroid => widget.isAndroidOverride ?? _driveService.isAndroid;
 
   bool get _isDesktop => !_isAndroid && _driveService.desktopPicker.isSupported;
 
+  static Future<List<MidiPortInfo>> _defaultMidiPortEnumerator() {
+    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+      return Future<List<MidiPortInfo>>.value(const <MidiPortInfo>[]);
+    }
+    return MethodChannelMvaveTransport.probePorts();
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _logger = widget.logger ?? DiagnosticLogger.instance;
     _driveService = widget.driveService ??
         UsbDriveService(
@@ -146,6 +183,14 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         RigBankService(
           logger: _logger,
           safBridge: _driveService.safBridge,
+        );
+    _coordinator = widget.deviceCoordinator ??
+        DeviceConnectionCoordinator(
+          scanUsbDrives: _driveService.detectUsbDrives,
+          readSavedSafTree: _isAndroid ? _driveService.getSavedSafTree : null,
+          enumerateMidiPorts:
+              widget.midiPortEnumerator ?? _defaultMidiPortEnumerator,
+          logger: _logger,
         );
     _directoryCheck =
         widget.directoryCheckOverride ?? FileSystemEntity.isDirectory;
@@ -168,13 +213,36 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     if (widget.enableDrivePolling) {
       _drivePollTimer = Timer.periodic(
         _drivePollInterval,
-        (_) => _refreshDrives(isBackgroundPoll: true),
+        (_) {
+          if (_isAppActive) {
+            unawaited(_refreshDrives(isBackgroundPoll: true));
+          }
+        },
       );
     }
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _didInitDeps = true;
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final resumed = state == AppLifecycleState.resumed;
+    if (_isAppActive == resumed) {
+      return;
+    }
+    _isAppActive = resumed;
+    if (resumed && mounted) {
+      unawaited(_refreshDrives(isBackgroundPoll: true));
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _drivePollTimer?.cancel();
     _fileDropSubscription?.cancel();
     _fileDropSubscription = null;
@@ -517,11 +585,17 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     return true;
   }
 
-  Future<void> _refreshDrives({bool isBackgroundPoll = false}) async {
-    if (_isDetectingDrives ||
-        _isPollingDrives ||
-        _isBusy ||
-        (isBackgroundPoll && _selectedProfile.supportsUsbMidi)) {
+  Future<void> _refreshDrives({
+    bool isBackgroundPoll = false,
+    bool isManualScan = false,
+  }) async {
+    if (_isDetectingDrives || _isPollingDrives) {
+      if (isManualScan) {
+        _pendingManualRescan = true;
+      }
+      return;
+    }
+    if (!isManualScan && _isBusy) {
       return;
     }
 
@@ -533,85 +607,138 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       });
     }
 
-    bool shouldAutoScan = false;
     final epoch = _driveStateEpoch;
+    DetectedDeviceCandidate? autoConnectTarget;
+    List<DetectedDeviceCandidate> conflictTargets =
+        const <DetectedDeviceCandidate>[];
+    String conflictSignature = '';
+    String? deferredNotice;
+    bool shouldAutoScanDrive = false;
+
     try {
-      final previousDrives = _detectedDrives;
-      final savedSaf =
-          _isAndroid ? await _driveService.getSavedSafTree() : null;
-      final drives = await _driveService.detectUsbDrives();
+      final isModalBlocking = _didInitDeps &&
+          !_isConflictDialogOpen &&
+          mounted &&
+          (ModalRoute.of(context)?.isCurrent == false);
+      final effectiveBusy = _isBusy ||
+          _isHandlingDrop ||
+          _isPickerActive ||
+          _mvaveIsBusy ||
+          isModalBlocking;
+      final effectiveDirty = _hasSonicIrUnsavedEdits || _mvaveHasUnsavedEdits;
+
+      final decision = await _coordinator.poll(
+        isBusy: effectiveBusy,
+        hasUnsavedEdits: effectiveDirty,
+        isManualScan: isManualScan,
+        isConflictDialogOpen: _isConflictDialogOpen,
+      );
       if (!mounted || epoch != _driveStateEpoch) return;
-      final safChanged = _savedSafTree != savedSaf;
 
-      // Log only actual USB mount/unmount state transitions — never routine
-      // unchanged 2-second poll ticks.
-      final previousPaths = previousDrives.map((d) => d.path).toSet();
-      final currentPaths = drives.map((d) => d.path).toSet();
-      for (final drive in drives) {
-        if (!previousPaths.contains(drive.path)) {
-          _logger.info(
-            LogCategory.usb,
-            'USB drive mounted: ${drive.label}'
-            '${drive.looksLikeSonicIr ? ' [SonicIR]' : ''} (${drive.path})',
-          );
+      final snapshot = decision.snapshot;
+      final drives = snapshot.allDrives;
+      final savedSaf = snapshot.savedSafTree;
+      final drivesChanged =
+          !_driveListsEqual(_detectedDrives, drives) || _savedSafTree != savedSaf;
+
+      if (decision.kind == DeviceCoordinatorActionKind.activeDeviceDisconnected) {
+        final removed = decision.disconnectedDevice!;
+        if (removed.family == DetectedDeviceFamily.sonicIr) {
+          final removedPath = removed.endpoint;
+          setState(() {
+            _detectedDrives = drives;
+            _savedSafTree = savedSaf;
+            if (_selectedDrivePath == removedPath) {
+              _selectedDrivePath = null;
+            }
+            if (_pathController.text.trim() == removedPath) {
+              _pathController.clear();
+            }
+            if (!_hasSonicIrUnsavedEdits) {
+              _slots = _createEmptySlots(_selectedProfile.slotCount);
+              _selectedSlotIndex = 0;
+              _clearWaveformPreviewState();
+              _displacedRootWavs = const <String>[];
+              _corruptFiles = const <String>[];
+              _foundIndexFiles = const <String>[];
+              _lastSyncResult = null;
+              _hasClearedOnPedalSlot = false;
+              _statusBannerMessage =
+                  'USB drive disconnected ($removedPath). Connect your SonicIR pedal to auto-detect.';
+            } else {
+              _statusBannerMessage =
+                  'USB drive disconnected ($removedPath). Unsaved staged edits were preserved.';
+            }
+          });
+        } else {
+          setState(() {
+            _detectedDrives = drives;
+            _savedSafTree = savedSaf;
+            _mvaveDisconnectRequestId++;
+          });
         }
-      }
-      for (final drive in previousDrives) {
-        if (!currentPaths.contains(drive.path)) {
-          _logger.info(
-            LogCategory.usb,
-            'USB drive unmounted: ${drive.label} (${drive.path})',
-          );
+
+        if (decision.targetCandidate != null) {
+          autoConnectTarget = decision.targetCandidate;
+        } else if (decision.conflictCandidates.length >= 2) {
+          conflictTargets = decision.conflictCandidates;
+          conflictSignature = snapshot.signature;
         }
-      }
+      } else {
+        // Handle manual non-candidate drive removal cleanly as well.
+        final manualDriveRemoved = _selectedDrivePath != null &&
+            !drives.any((d) => d.path == _selectedDrivePath);
+        if (manualDriveRemoved) {
+          final removedPath = _selectedDrivePath!;
+          _logger.warn(
+            LogCategory.usb,
+            'Active USB drive disconnected ($removedPath); cleared slot workspace.',
+          );
+          setState(() {
+            _detectedDrives = drives;
+            _savedSafTree = savedSaf;
+            _selectedDrivePath = null;
+            if (_pathController.text.trim() == removedPath) {
+              _pathController.clear();
+            }
+            if (!_hasSonicIrUnsavedEdits) {
+              _slots = _createEmptySlots(_selectedProfile.slotCount);
+              _selectedSlotIndex = 0;
+              _clearWaveformPreviewState();
+              _displacedRootWavs = const <String>[];
+              _corruptFiles = const <String>[];
+              _foundIndexFiles = const <String>[];
+              _lastSyncResult = null;
+              _hasClearedOnPedalSlot = false;
+              _statusBannerMessage =
+                  'USB drive disconnected ($removedPath). Connect your SonicIR pedal to auto-detect.';
+            } else {
+              _statusBannerMessage =
+                  'USB drive disconnected ($removedPath). Unsaved staged edits were preserved.';
+            }
+          });
+        } else if (drivesChanged) {
+          setState(() {
+            _detectedDrives = drives;
+            _savedSafTree = savedSaf;
+          });
+        }
 
-      final activeDriveRemoved = _selectedDrivePath != null &&
-          !drives.any((d) => d.path == _selectedDrivePath);
-
-      if (activeDriveRemoved) {
-        final removedPath = _selectedDrivePath!;
-        _logger.warn(
-          LogCategory.usb,
-          'Active USB drive disconnected ($removedPath); cleared slot workspace.',
-        );
-        setState(() {
-          _detectedDrives = drives;
-          _savedSafTree = savedSaf;
-          _selectedDrivePath = null;
-          if (_pathController.text.trim() == removedPath) {
-            _pathController.clear();
-          }
-          _slots = _createEmptySlots(_selectedProfile.slotCount);
-          _selectedSlotIndex = 0;
-          _clearWaveformPreviewState();
-          _displacedRootWavs = const <String>[];
-          _corruptFiles = const <String>[];
-          _foundIndexFiles = const <String>[];
-          _lastSyncResult = null;
-          _statusBannerMessage =
-              'USB drive disconnected ($removedPath). Connect your SonicIR pedal to auto-detect.';
-        });
-      } else if (drives.isNotEmpty &&
-          _selectedDrivePath == null &&
-          _pathController.text.trim().isEmpty) {
-        final topDrive = drives.first;
-        setState(() {
-          _detectedDrives = drives;
-          _savedSafTree = savedSaf;
-          _selectedDrivePath = topDrive.path;
-          _pathController.text = topDrive.path;
-          _statusBannerMessage = null;
-          _errorBannerMessage = null;
-        });
-        shouldAutoScan = true;
-      } else if (!_driveListsEqual(_detectedDrives, drives) || safChanged) {
-        setState(() {
-          _detectedDrives = drives;
-          _savedSafTree = savedSaf;
-        });
+        switch (decision.kind) {
+          case DeviceCoordinatorActionKind.autoConnect:
+            autoConnectTarget = decision.targetCandidate;
+          case DeviceCoordinatorActionKind.promptConflict:
+            conflictTargets = decision.conflictCandidates;
+            conflictSignature = snapshot.signature;
+          case DeviceCoordinatorActionKind.deferredWhileBusy:
+            deferredNotice = decision.noticeMessage;
+          case DeviceCoordinatorActionKind.none:
+          case DeviceCoordinatorActionKind.activeDeviceDisconnected:
+            break;
+        }
       }
     } catch (e) {
-      _logger.error(LogCategory.usb, 'USB drive detection error: $e');
+      _logger.error(LogCategory.usb, 'Device detection error: $e');
     } finally {
       _isPollingDrives = false;
       if (!isBackgroundPoll && mounted) {
@@ -621,9 +748,123 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       }
     }
 
-    if (shouldAutoScan && mounted && epoch == _driveStateEpoch) {
+    if (!mounted || epoch != _driveStateEpoch) return;
+
+    if (deferredNotice != null) {
+      _showDropSnackBar(
+        deferredNotice,
+        key: const ValueKey<String>('device_deferred_notice_snackbar'),
+      );
+    }
+
+    if (conflictTargets.length >= 2) {
+      await _showConflictDialog(
+        candidates: conflictTargets,
+        signature: conflictSignature,
+      );
+    } else if (autoConnectTarget != null) {
+      shouldAutoScanDrive = await _connectToCandidate(autoConnectTarget);
+    }
+
+    if (shouldAutoScanDrive && mounted && epoch == _driveStateEpoch) {
       await _scanDrive();
     }
+
+    if (_pendingManualRescan && mounted) {
+      _pendingManualRescan = false;
+      await _refreshDrives(isManualScan: true);
+    }
+  }
+
+  Future<void> _showConflictDialog({
+    required List<DetectedDeviceCandidate> candidates,
+    required String signature,
+  }) async {
+    if (!mounted || _isConflictDialogOpen || candidates.length < 2) {
+      return;
+    }
+    _isConflictDialogOpen = true;
+    DetectedDeviceCandidate? chosen;
+    try {
+      chosen = await showDialog<DetectedDeviceCandidate>(
+        context: context,
+        barrierDismissible: true,
+        builder: (dialogContext) => DeviceConflictDialog(
+          candidates: candidates,
+          activeDeviceId: _coordinator.activeDevice?.id,
+        ),
+      );
+    } finally {
+      _isConflictDialogOpen = false;
+    }
+
+    if (!mounted) return;
+    _coordinator.markConflictHandled(signature, chosen: chosen);
+    if (chosen != null) {
+      final shouldScan = await _connectToCandidate(chosen);
+      if (shouldScan && mounted) {
+        await _scanDrive();
+      }
+    }
+  }
+
+  Future<bool> _connectToCandidate(DetectedDeviceCandidate candidate) async {
+    if (!mounted) return false;
+    if (candidate.family == DetectedDeviceFamily.sonicIr) {
+      final drive = candidate.drive;
+      if (drive == null) return false;
+      final alreadySelected = !_selectedProfile.supportsUsbMidi &&
+          _selectedDrivePath == drive.path &&
+          _coordinator.activeDevice?.id == candidate.id;
+      if (alreadySelected) {
+        return false;
+      }
+      if (_selectedProfile.supportsUsbMidi) {
+        _mvaveDisconnectRequestId++;
+      }
+      _coordinator.markConnected(candidate);
+      setState(() {
+        _selectedProfile = DeviceProfile.sonicakeSonicIr;
+        _selectedDrivePath = drive.path;
+        _pathController.text = drive.path;
+        _statusBannerMessage = null;
+        _errorBannerMessage = null;
+      });
+      return true;
+    }
+
+    final port = candidate.midiPort;
+    if (port == null) return false;
+    _coordinator.markConnected(candidate);
+    setState(() {
+      _selectedProfile = DeviceProfile.mvaveIrBox;
+      _mvaveAutoConnectPort = port;
+      _mvaveAutoConnectRequestId++;
+      _statusBannerMessage = null;
+      _errorBannerMessage = null;
+    });
+    return false;
+  }
+
+  void _disconnectSonicIrDrive() {
+    final activePath = _selectedDrivePath ?? _pathController.text.trim();
+    if (activePath.isEmpty) return;
+    _driveStateEpoch++;
+    _coordinator.markManuallyDisconnected(deviceId: 'sonicir:$activePath');
+    setState(() {
+      _selectedDrivePath = null;
+      _pathController.clear();
+      _slots = _createEmptySlots(_selectedProfile.slotCount);
+      _selectedSlotIndex = 0;
+      _clearWaveformPreviewState();
+      _displacedRootWavs = const <String>[];
+      _corruptFiles = const <String>[];
+      _foundIndexFiles = const <String>[];
+      _lastSyncResult = null;
+      _hasClearedOnPedalSlot = false;
+      _statusBannerMessage =
+          'Disconnected USB drive ($activePath). Click Scan / Switch Device or reconnect to resume.';
+    });
   }
 
   Future<void> _browseFolder() async {
@@ -633,6 +874,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     }
     final initial = _pathController.text.trim();
     final String? picked;
+    _isPickerActive = true;
     try {
       picked = await _driveService.pickFolder(
         initialDirectory: initial.isNotEmpty ? initial : null,
@@ -650,6 +892,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         _errorBannerMessage = 'Could not open folder picker: $e';
       });
       return;
+    } finally {
+      _isPickerActive = false;
     }
     if (!mounted || picked == null || picked.isEmpty) {
       return;
@@ -672,6 +916,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
   }
 
   Future<void> _pickSafDrive() async {
+    _isPickerActive = true;
     try {
       final picked = await _driveService.pickSafDrive();
       if (!mounted || picked == null) {
@@ -683,6 +928,9 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         label: '${picked.displayName} (SAF)',
         looksLikeSonicIr: true,
         isSaf: true,
+      );
+      _coordinator.markConnected(
+        DetectedDeviceCandidate.fromSonicIrDrive(safDrive),
       );
       final updatedDrives = UsbDriveService.sortDetectedDrives(<DetectedDrive>[
         safDrive,
@@ -702,6 +950,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       setState(() {
         _errorBannerMessage = 'Failed to select SAF USB drive: $e';
       });
+    } finally {
+      _isPickerActive = false;
     }
   }
 
@@ -713,6 +963,11 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         return;
       }
       _driveStateEpoch++;
+      if (previousUri != null) {
+        _coordinator.markManuallyDisconnected(deviceId: 'sonicir:$previousUri');
+      } else {
+        _coordinator.markManuallyDisconnected();
+      }
       final wasActiveSaf = previousUri != null &&
           (_selectedDrivePath == previousUri ||
               _pathController.text.trim() == previousUri);
@@ -731,6 +986,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
           _corruptFiles = const <String>[];
           _foundIndexFiles = const <String>[];
           _lastSyncResult = null;
+          _hasClearedOnPedalSlot = false;
           _statusBannerMessage =
               'Disconnected SAF USB drive. Select your SonicIR USB drive to reconnect.';
         }
@@ -772,6 +1028,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         _displacedRootWavs = result.displacedRootWavs;
         _corruptFiles = result.corruptFiles;
         _foundIndexFiles = result.foundIndexFiles;
+        _hasClearedOnPedalSlot = false;
       });
       _refreshSelectedSlotWaveform(forceReload: true);
     } on FileSystemException catch (e) {
@@ -796,6 +1053,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
 
   Future<void> _assignSingleWav(int slotIndex) async {
     final List<String> files;
+    _isPickerActive = true;
     try {
       files = await _driveService.pickWavFiles(
         allowMultiple: false,
@@ -814,6 +1072,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         _errorBannerMessage = 'Could not pick WAV file: $e';
       });
       return;
+    } finally {
+      _isPickerActive = false;
     }
     if (!mounted || files.isEmpty) {
       return;
@@ -1115,6 +1375,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
     }
 
     final List<String> files;
+    _isPickerActive = true;
     try {
       files = await _driveService.pickWavFiles(
         allowMultiple: true,
@@ -1133,6 +1394,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         _errorBannerMessage = 'Could not import WAV files: $e';
       });
       return;
+    } finally {
+      _isPickerActive = false;
     }
     if (!mounted || files.isEmpty) {
       return;
@@ -1147,6 +1410,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
 
   Future<void> _importFolderWavs() async {
     final String? folderPath;
+    _isPickerActive = true;
     try {
       folderPath = await _driveService.pickFolder(
         title: 'Import IR WAVs from Folder',
@@ -1163,6 +1427,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         _errorBannerMessage = 'Could not open folder picker: $e';
       });
       return;
+    } finally {
+      _isPickerActive = false;
     }
 
     if (!mounted || folderPath == null || folderPath.isEmpty) {
@@ -1295,6 +1561,10 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
       'Cleared slot ${current.formattedSlotNumber} ("${current.displayName}").',
     );
     setState(() {
+      if (current.status == SlotStatus.onPedal ||
+          current.status == SlotStatus.renamed) {
+        _hasClearedOnPedalSlot = true;
+      }
       _slots[slotIndex] = current.copyWith(
         displayName: '',
         sourceFilePath: null,
@@ -1569,6 +1839,7 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
         _displacedRootWavs = refreshedScan.displacedRootWavs;
         _corruptFiles = refreshedScan.corruptFiles;
         _foundIndexFiles = refreshedScan.foundIndexFiles;
+        _hasClearedOnPedalSlot = false;
         _isSyncing = false;
         _syncProgressMessage = null;
         _syncProgressValue = null;
@@ -1704,6 +1975,30 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                     safBridge: _driveService.safBridge,
                     fileDropService: _fileDropService,
                     isAndroidOverride: _isAndroid,
+                    autoConnectPort: _mvaveAutoConnectPort,
+                    autoConnectRequestId: _mvaveAutoConnectRequestId,
+                    externalDisconnectRequestId: _mvaveDisconnectRequestId,
+                    onConnected: (port) {
+                      _coordinator.markConnected(
+                        DetectedDeviceCandidate.fromMvavePort(port),
+                      );
+                    },
+                    onDisconnected: ({required isManual, portId, reason}) {
+                      if (isManual) {
+                        _coordinator.markManuallyDisconnected(
+                          deviceId: portId != null ? 'mvave:$portId' : null,
+                        );
+                      } else {
+                        _coordinator.clearActiveDevice();
+                      }
+                    },
+                    onAutoConnectFailed: (port, _) {
+                      _coordinator.markAutoConnectFailed('mvave:${port.id}');
+                    },
+                    onActivityChanged: ({required isBusy, required hasUnsavedEdits}) {
+                      _mvaveIsBusy = isBusy;
+                      _mvaveHasUnsavedEdits = hasUnsavedEdits;
+                    },
                     wavPickerOverride: () async {
                       final files = await _driveService.pickWavFiles(
                         allowMultiple: false,
@@ -2082,6 +2377,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                         ? null
                         : (profile) {
                             if (profile != null && !profile.comingSoon) {
+                              _coordinator
+                                  .suppressCurrentDevicesForManualProfileSwitch();
                               setState(() {
                                 _selectedProfile = profile;
                               });
@@ -2094,19 +2391,27 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
           ),
 
           // USB Drive Selector + Manual Path + Browse + Scan + Sync (SonicIR)
-          // or concise About button (M-Vave USB-MIDI mode).
+          // or concise Scan/Switch + About controls (M-Vave USB-MIDI mode).
           if (!showSonicIrControls)
-            IconButton(
-              key: const ValueKey<String>('about_diagnostics_button'),
-              tooltip: 'About & Diagnostics',
-              visualDensity: VisualDensity.compact,
-              constraints: const BoxConstraints.tightFor(
-                width: 36,
-                height: 36,
-              ),
-              padding: EdgeInsets.zero,
-              onPressed: _openAboutDialog,
-              icon: const Icon(Icons.info_outline, size: 20),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                _buildScanSwitchButton(),
+                IconButton(
+                  key: const ValueKey<String>('about_diagnostics_button'),
+                  tooltip: 'About & Diagnostics',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 36,
+                    height: 36,
+                  ),
+                  padding: EdgeInsets.zero,
+                  onPressed: _openAboutDialog,
+                  icon: const Icon(Icons.info_outline, size: 20),
+                ),
+              ],
             )
           else
           Wrap(
@@ -2114,6 +2419,8 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
             runSpacing: 8,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
+              _buildScanSwitchButton(),
+
               // Detected USB drives dropdown
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -2168,6 +2475,21 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                         : (path) {
                             if (path == null) return;
                             _driveStateEpoch++;
+                            DetectedDrive? selected;
+                            for (final d in _detectedDrives) {
+                              if (d.path == path) {
+                                selected = d;
+                                break;
+                              }
+                            }
+                            if (selected != null &&
+                                (selected.looksLikeSonicIr || selected.isSaf)) {
+                              _coordinator.markConnected(
+                                DetectedDeviceCandidate.fromSonicIrDrive(
+                                  selected,
+                                ),
+                              );
+                            }
                             setState(() {
                               _selectedDrivePath = path;
                               _pathController.text = path;
@@ -2189,9 +2511,17 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
                 padding: EdgeInsets.zero,
                 onPressed: (_isBusy || _isDetectingDrives)
                     ? null
-                    : () => _refreshDrives(),
+                    : () => _refreshDrives(isManualScan: true),
                 icon: const Icon(Icons.refresh, size: 18),
               ),
+
+              if (!_isAndroid && _selectedDrivePath != null)
+                OutlinedButton.icon(
+                  key: const ValueKey<String>('sonicir_disconnect_button'),
+                  onPressed: _isBusy ? null : _disconnectSonicIrDrive,
+                  icon: const Icon(Icons.link_off, size: 16),
+                  label: const Text('Disconnect'),
+                ),
 
               // Manual path field
               SizedBox(
@@ -2258,6 +2588,21 @@ class _SlotManagerScreenState extends State<SlotManagerScreen> {
             ],
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildScanSwitchButton() {
+    final candidateCount = _coordinator.lastSnapshot?.candidates.length ?? 0;
+    final hasMultiple = candidateCount >= 2;
+    return OutlinedButton.icon(
+      key: const ValueKey<String>('scan_switch_device_button'),
+      onPressed: (_isBusy || _mvaveIsBusy || _isDetectingDrives)
+          ? null
+          : () => _refreshDrives(isManualScan: true),
+      icon: Icon(hasMultiple ? Icons.device_hub : Icons.sensors, size: 16),
+      label: Text(
+        hasMultiple ? 'Switch Device ($candidateCount)' : 'Scan Devices',
       ),
     );
   }

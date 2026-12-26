@@ -295,5 +295,99 @@ void main() {
       expect(transport.isOpen, isFalse);
       expect(reasons, <String>['USB cable unplugged']);
     });
+
+    test('probePorts parses ports and handles MissingPlugin/Platform/Timeout gracefully', () async {
+      handler = (call) {
+        if (call.method == 'listPorts') {
+          return <Object?>[
+            <String, Object?>{
+              'id': 'hw:1,0,0',
+              'name': 'SINCO MIDI 1 (hw:1,0,0)',
+              'isInput': true,
+              'isOutput': true,
+            },
+          ];
+        }
+        return null;
+      };
+      final parsed = await MethodChannelMvaveTransport.probePorts(
+        channel: channel,
+      );
+      expect(parsed, hasLength(1));
+      expect(parsed.first.id, 'hw:1,0,0');
+      expect(calls.map((c) => c.method), <String>['listPorts']);
+
+      handler = (_) => throw MissingPluginException();
+      expect(
+        await MethodChannelMvaveTransport.probePorts(channel: channel),
+        isEmpty,
+      );
+
+      handler = (_) => throw PlatformException(code: 'unavailable');
+      expect(
+        await MethodChannelMvaveTransport.probePorts(channel: channel),
+        isEmpty,
+      );
+
+      handler = (_) async {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+        return const <Object?>[];
+      };
+      expect(
+        await MethodChannelMvaveTransport.probePorts(
+          channel: channel,
+          timeout: const Duration(milliseconds: 20),
+        ),
+        isEmpty,
+      );
+    });
+
+    test('probePorts does not disturb an open transport handler or active port', () async {
+      const port = MidiPortInfo(
+        id: 'hw:1,0,0',
+        name: 'SINCO MIDI 1',
+        isInput: true,
+        isOutput: true,
+      );
+      handler = (call) {
+        if (call.method == 'listPorts') {
+          return <Object?>[
+            <String, Object?>{
+              'id': port.id,
+              'name': port.name,
+              'isInput': true,
+              'isOutput': true,
+            },
+          ];
+        }
+        return null;
+      };
+
+      final transport = MethodChannelMvaveTransport(channel: channel);
+      addTearDown(transport.dispose);
+      await transport.open(inputPort: port, outputPort: port);
+
+      final probed = await MethodChannelMvaveTransport.probePorts(
+        channel: channel,
+      );
+      expect(probed, hasLength(1));
+      expect(transport.isOpen, isTrue);
+      expect(transport.activeInputPort?.id, port.id);
+      expect(calls.any((c) => c.method == 'closePort'), isFalse);
+
+      final expected = Uint8List.fromList(<int>[
+        0xF0,
+        0x00,
+        0x32,
+        0x11,
+        0x7F,
+        0xF7,
+      ]);
+      await _simulateNativeCallback(channelName, 'onSysEx', expected);
+      final received = await transport.receiveSysEx(
+        timeout: const Duration(milliseconds: 200),
+      );
+      expect(received, expected);
+    });
   });
 }
