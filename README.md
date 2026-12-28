@@ -71,6 +71,7 @@ See [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) for architecture rules and [SPEC.md
    - Interactive pure-Flutter 2D frequency-response graph (log `20 Hz–20 kHz` X-axis, `±12 dB` Y-axis) with 9 color-coordinated draggable nodes, 9 matching selector chips below the graph, and selected-band enable/bypass + Frequency, Gain, and Q sliders.
    - Reuses pure-Dart RBJ biquad math (`lib/dsp/biquad_filter.dart` / `biquad_response.dart`), enforces the verified 40-byte `0x1C00..0x1C27` layout while preserving reserved byte `0x1C15` verbatim, and gates RAM preview/flash Save behind a verified 32-slot backup.
    - Live RAM preview coalesces rapid drags via `MvaveEqPreviewThrottler` (`Refresh(2)` for EQ bands, `Refresh(1)` for global `eq_on`), with **Revert** and dry-run **Save EQ to Slot** + raw-flash read-back verification. Unsaved EQ edits defer coordinator hotplug polls until saved or reverted.
+   - **Read-Only `readChunkSize` Benchmark**: Click **Read Benchmark** in the M-Vave toolbar (while connected, idle, and with no unsaved EQ edits) to benchmark candidate read chunk sizes (`128`, `192`, `240`, `256`, `384`, `512` B) against a `128` B baseline on a single 8,192-byte preset block using strictly read-only `0x23` commands (zero writes, saves, or refreshes), inspect byte-for-byte + CRC32 verification results, and copy a plain-text report. Production default `readChunkSize` remains `128` B.
 
 6. **Local Rig Banks & Tester Diagnostics**:
    - Open **Rig Banks** from the top bar to save any 11-slot arrangement (with notes and self-contained copied `slot_01.wav`–`slot_11.wav` files) to your local library (`$XDG_DATA_HOME/baffle/banks` or `$HOME/.local/share/baffle/banks` on Linux, `%APPDATA%\baffle\banks` on Windows, and app files dir on Android). Reload, rename, delete, or **Load & Sync** directly through the safe backup + `FILELIST` pipeline.
@@ -110,7 +111,7 @@ Download `SHA256SUMS.txt` alongside your platform archive from the GitHub Releas
 - **Windows (`baffle-windows-x64-<version>.zip`)**:
   Extract the `.zip` archive to a user-writable folder and run `baffle.exe` (keep all bundled `.dll` files and the `data/` folder alongside `baffle.exe`).
 - **Android (`baffle-android-<version>.apk`)**:
-  Transfer and sideload the APK on your Android device (allow installs from your browser/file manager if prompted). *Beta release APKs are currently signed with Gradle's debug key until a dedicated release signing keystore is configured.*
+  Transfer and sideload the APK on your Android device (allow installs from your browser/file manager if prompted). GitHub Actions CI signs release APKs when the repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` are configured and verifies the resulting certificate with `apksigner` (failing if an `Android Debug` certificate is detected). Tag builds (`refs/tags/*`) fail closed if signing secrets are missing; non-tag branch/PR builds emit a warning and fall back to Gradle's debug signing config.
 
 ### Beta Tester Smoke-Test Checklist
 See [docs/SMOKE_TEST.md](docs/SMOKE_TEST.md) for the step-by-step verification checklist across Linux, Windows, Android, physical Sonicake SonicIR hardware, the M-Vave IR Box hardware discovery worksheet, and the bug report template.

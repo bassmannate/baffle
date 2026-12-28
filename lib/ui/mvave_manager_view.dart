@@ -15,6 +15,7 @@ import '../midi/mvave_client.dart';
 import '../midi/mvave_eq_model.dart';
 import '../midi/mvave_preset_codec.dart';
 import '../midi/mvave_protocol.dart';
+import '../midi/mvave_read_benchmark.dart';
 import '../models/device_profile.dart';
 import '../models/ir_slot.dart';
 import '../services/desktop_picker_service.dart';
@@ -27,6 +28,7 @@ import 'mvave_confirm_dialogs.dart';
 import 'widgets/dsp_control_bar.dart';
 import 'widgets/ir_waveform_preview.dart';
 import 'widgets/mvave_eq_editor.dart';
+import 'widgets/mvave_read_benchmark_dialog.dart';
 
 /// Factory producing a [MvaveMidiTransport] instance (overridable in tests).
 typedef MvaveTransportFactory = MvaveMidiTransport Function();
@@ -178,6 +180,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   bool _isRestoringSlot = false;
   bool _isSavingEq = false;
   bool _isRevertingEq = false;
+  bool _isBenchmarking = false;
   bool? _lastReportedBusy;
   bool? _lastReportedDirty;
   int _lastHandledAutoConnectRequestId = -1;
@@ -247,7 +250,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isWritingSlot ||
       _isRestoringSlot ||
       _isSavingEq ||
-      _isRevertingEq;
+      _isRevertingEq ||
+      _isBenchmarking;
 
   bool get _hasUnsavedEqEdits {
     final block = _inspectedPreset;
@@ -1857,6 +1861,14 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
             ),
           ),
           OutlinedButton.icon(
+            key: const ValueKey<String>('mvave_read_benchmark_button'),
+            onPressed: (!_isConnected || _isBusy || _hasUnsavedEqEdits)
+                ? null
+                : _openReadBenchmarkDialog,
+            icon: const Icon(Icons.speed, size: 17),
+            label: const Text('Read Benchmark'),
+          ),
+          OutlinedButton.icon(
             key: const ValueKey<String>('mvave_refresh_ports_button'),
             onPressed: (_isConnected || _isBusy) ? null : _refreshPorts,
             icon: const Icon(Icons.refresh, size: 17),
@@ -1882,6 +1894,43 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         ],
       ),
     );
+  }
+
+  Future<void> _openReadBenchmarkDialog() async {
+    if (!_isConnected || _isBusy || _hasUnsavedEqEdits) {
+      return;
+    }
+    setState(() {
+      _isBenchmarking = true;
+    });
+    _reportActivityIfChanged();
+    try {
+      final benchmark = MvaveReadBenchmark(
+        transport: _transport,
+        client: _client,
+        logger: _logger,
+      );
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => MvaveReadBenchmarkDialog(
+          onRun: ({onProgress}) => benchmark.run(
+            wireSlot: _inspectedSlotIndex,
+            deviceName: _deviceInfo?.name,
+            onProgress: onProgress,
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isBenchmarking = false;
+        });
+      } else {
+        _isBenchmarking = false;
+      }
+      _reportActivityIfChanged();
+    }
   }
 
   Widget _buildFeedbackBanners(ThemeData theme, ColorScheme scheme) {

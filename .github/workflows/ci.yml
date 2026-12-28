@@ -227,12 +227,84 @@ jobs:
         shell: bash
         run: flutter pub get
 
-      # android/app/build.gradle.kts currently uses Gradle's built-in debug
-      # signingConfig for release builds so CI produces sideloadable release
-      # APKs without requiring external keystore secrets during beta testing.
+      - name: Configure Android release signing
+        id: signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          PRESENT=0
+          for var_name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -n "${!var_name:-}" ]]; then
+              PRESENT=$((PRESENT + 1))
+            else
+              MISSING+=("${var_name}")
+            fi
+          done
+
+          if [[ "${PRESENT}" -eq 4 ]]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/baffle-release.jks"
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n' | base64 --decode > "${KEYSTORE_PATH}"
+            chmod 600 "${KEYSTORE_PATH}"
+            {
+              printf 'ANDROID_KEYSTORE_PATH=%s\n' "${KEYSTORE_PATH}"
+              printf 'ANDROID_KEYSTORE_PASSWORD=%s\n' "${ANDROID_KEYSTORE_PASSWORD}"
+              printf 'ANDROID_KEY_ALIAS=%s\n' "${ANDROID_KEY_ALIAS}"
+              printf 'ANDROID_KEY_PASSWORD=%s\n' "${ANDROID_KEY_PASSWORD}"
+            } >> "${GITHUB_ENV}"
+            echo "signed_with_release=true" >> "${GITHUB_OUTPUT}"
+            echo "Configured Android release keystore signing."
+          elif [[ "${PRESENT}" -gt 0 ]]; then
+            echo "::error::Incomplete Android release signing configuration. Missing secret(s): ${MISSING[*]}"
+            exit 1
+          else
+            if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+              echo "::error::Android release signing secrets are required for tag builds (missing: ${MISSING[*]}). Refusing to publish a debug-signed APK."
+              exit 1
+            fi
+            echo "::warning::Android release signing secrets are not configured; falling back to debug signing for non-tag build."
+            echo "signed_with_release=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Build Android release APK
         shell: bash
         run: flutter build apk --release
+
+      - name: Verify Android APK signature
+        shell: bash
+        env:
+          SIGNED_WITH_RELEASE: ${{ steps.signing.outputs.signed_with_release }}
+        run: |
+          set -euo pipefail
+          APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER=""
+          if [[ -n "${SDK_ROOT}" && -d "${SDK_ROOT}/build-tools" ]]; then
+            APKSIGNER="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner | sort -V | tail -n 1 || true)"
+          fi
+
+          if [[ -n "${APKSIGNER}" ]]; then
+            echo "Verifying APK signature with ${APKSIGNER}"
+            CERT_OUTPUT="$("${APKSIGNER}" verify --print-certs "${APK_PATH}")"
+          else
+            echo "apksigner not found under build-tools; falling back to keytool"
+            CERT_OUTPUT="$(keytool -printcert -jarfile "${APK_PATH}")"
+          fi
+
+          printf '%s\n' "${CERT_OUTPUT}"
+
+          if [[ "${SIGNED_WITH_RELEASE}" == "true" ]]; then
+            if printf '%s\n' "${CERT_OUTPUT}" | grep -qi "Android Debug"; then
+              echo "::error::Release-signed APK unexpectedly contains an Android Debug certificate."
+              exit 1
+            fi
+            echo "Verified release APK is not signed with Android Debug certificate."
+          fi
 
       - name: Stage Android release APK
         shell: bash
@@ -251,6 +323,11 @@ jobs:
           name: baffle-android
           path: dist/baffle-android-*.apk
           if-no-files-found: error
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/baffle-release.jks"
 
   release:
     name: Publish GitHub Release

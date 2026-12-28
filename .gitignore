@@ -54,3 +54,11 @@ mvave_backup/
 backups/
 slot_*.bin
 !test/**/slot_*.bin
+
+# Android release signing keystores and credentials (never commit)
+*.jks
+*.keystore
+*.p12
+*.b64
+key.properties
+android/key.properties
