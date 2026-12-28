@@ -1,7 +1,10 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 
 import '../../midi/mvave_eq_model.dart';
 import '../../midi/mvave_preset_codec.dart';
@@ -21,7 +24,9 @@ const List<Color> mvaveEqBandColors = <Color>[
 ];
 
 /// Interactive pure-Flutter 2D parametric EQ frequency response graph with
-/// 9 color-coordinated draggable nodes (logarithmic X frequency, dB Y gain).
+/// 9 color-coordinated draggable nodes (logarithmic X frequency, dB Y gain),
+/// desktop hover + scroll-wheel Q adjustment (Linux/Windows), and Android
+/// two-finger pinch-to-Q support.
 class MvaveEqGraph extends StatefulWidget {
   const MvaveEqGraph({
     super.key,
@@ -30,6 +35,10 @@ class MvaveEqGraph extends StatefulWidget {
     required this.selectedBandIndex,
     required this.onBandSelected,
     required this.onBandDragged,
+    this.onBandQChanged,
+    this.shouldDeferWheelToPane,
+    this.onWheelEventClaimed,
+    this.onTrackpadGestureClaimed,
     this.isInteractive = true,
     this.height = 210.0,
     this.sampleRate = MvaveEqLimits.defaultSampleRate,
@@ -41,6 +50,10 @@ class MvaveEqGraph extends StatefulWidget {
   final ValueChanged<int> onBandSelected;
   final void Function(int bandIndex, int freqHz, int gainTenthsDb)
       onBandDragged;
+  final void Function(int bandIndex, int qTenths)? onBandQChanged;
+  final bool Function(Offset globalPosition)? shouldDeferWheelToPane;
+  final void Function(PointerScrollEvent event)? onWheelEventClaimed;
+  final VoidCallback? onTrackpadGestureClaimed;
   final bool isInteractive;
   final double height;
   final double sampleRate;
@@ -111,8 +124,48 @@ class MvaveEqGraph extends StatefulWidget {
 }
 
 class _MvaveEqGraphState extends State<MvaveEqGraph> {
+  final MvaveEqScrollAccumulator _qScrollAccumulator =
+      MvaveEqScrollAccumulator();
   int? _draggingBandIndex;
+  int? _hoveredBandIndex;
+  int? _pinchingBandIndex;
+  int? _pendingSelectedBandIndex;
+  double? _pinchStartQ;
+  int? _lastPinchSentQTenths;
   Size _lastSize = Size.zero;
+
+  bool get _isDesktopScrollPlatform =>
+      defaultTargetPlatform == TargetPlatform.linux ||
+      defaultTargetPlatform == TargetPlatform.windows;
+
+  bool get _isAndroidPinchPlatform =>
+      defaultTargetPlatform == TargetPlatform.android;
+
+  int get _effectiveSelectedBandIndex =>
+      _pendingSelectedBandIndex ?? widget.selectedBandIndex;
+
+  Duration _eventTimestamp(PointerEvent event) {
+    return event.timeStamp != Duration.zero
+        ? event.timeStamp
+        : SchedulerBinding.instance.currentSystemFrameTimeStamp;
+  }
+
+  @override
+  void didUpdateWidget(covariant MvaveEqGraph oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.selectedBandIndex != oldWidget.selectedBandIndex ||
+        _pendingSelectedBandIndex == widget.selectedBandIndex) {
+      _pendingSelectedBandIndex = null;
+    }
+    if (!widget.isInteractive) {
+      _qScrollAccumulator.reset();
+      if (_pinchingBandIndex != null) {
+        _pinchingBandIndex = null;
+        _pinchStartQ = null;
+        _lastPinchSentQTenths = null;
+      }
+    }
+  }
 
   int? _hitTestNode(Offset localPosition) {
     if (_lastSize.isEmpty) return null;
@@ -154,6 +207,204 @@ class _MvaveEqGraphState extends State<MvaveEqGraph> {
     widget.onBandDragged(bandIndex, nextFreq, nextGainTenths);
   }
 
+  void _handleHover(PointerHoverEvent event) {
+    final nextHovered = _hitTestNode(event.localPosition);
+    if (nextHovered != _hoveredBandIndex) {
+      setState(() => _hoveredBandIndex = nextHovered);
+    }
+  }
+
+  void _handleHoverExit(PointerExitEvent event) {
+    if (_hoveredBandIndex != null) {
+      setState(() => _hoveredBandIndex = null);
+    }
+  }
+
+  MouseCursor _cursorForState() {
+    if (!_isDesktopScrollPlatform) {
+      return MouseCursor.defer;
+    }
+    if (_draggingBandIndex != null) {
+      return SystemMouseCursors.grabbing;
+    }
+    if (_hoveredBandIndex != null) {
+      return widget.isInteractive
+          ? SystemMouseCursors.grab
+          : SystemMouseCursors.click;
+    }
+    return MouseCursor.defer;
+  }
+
+  void _applyQScrollNotches(int bandIndex, int notches, {required bool fine}) {
+    if (!mounted || !widget.isInteractive || notches == 0) return;
+    final latestBands = decodeMvaveEqBands(widget.eqBlock);
+    if (bandIndex < 0 || bandIndex >= latestBands.length) return;
+    final latestBand = latestBands[bandIndex];
+    if (!latestBand.supportsQ) return;
+    if (bandIndex != widget.selectedBandIndex) {
+      _pendingSelectedBandIndex = bandIndex;
+      widget.onBandSelected(bandIndex);
+    }
+    final nextQTenths =
+        stepMvaveEqQByNotches(latestBand.qTenths, notches, fine: fine);
+    if (nextQTenths != latestBand.qTenths) {
+      widget.onBandQChanged?.call(bandIndex, nextQTenths);
+    }
+  }
+
+  int? _hitTestTrackpadQBand(Offset localPosition) {
+    if (!_isDesktopScrollPlatform ||
+        !widget.isInteractive ||
+        widget.onBandQChanged == null) {
+      return null;
+    }
+    final bandIndex = _hitTestNode(localPosition);
+    if (bandIndex == null) return null;
+    final bands = decodeMvaveEqBands(widget.eqBlock);
+    return bands[bandIndex].supportsQ ? bandIndex : null;
+  }
+
+  void _handleTrackpadPanZoomStart(int bandIndex) {
+    _qScrollAccumulator.reset();
+    widget.onTrackpadGestureClaimed?.call();
+    if (_hoveredBandIndex != bandIndex) {
+      setState(() => _hoveredBandIndex = bandIndex);
+    }
+    if (bandIndex != widget.selectedBandIndex) {
+      _pendingSelectedBandIndex = bandIndex;
+      widget.onBandSelected(bandIndex);
+    }
+  }
+
+  void _handleTrackpadPanZoomUpdate(
+    int bandIndex,
+    PointerPanZoomUpdateEvent event,
+  ) {
+    if (!mounted || !_isDesktopScrollPlatform || !widget.isInteractive) return;
+    final fine = HardwareKeyboard.instance.isShiftPressed;
+    // Flutter's Scrollable maps panDelta.dy < 0 to scrolling down (matching
+    // scrollDelta.dy > 0) and panDelta.dy > 0 to scrolling up (scrollDelta.dy < 0).
+    final effectiveDelta = resolveMvaveEqScrollDelta(
+      dx: -event.panDelta.dx,
+      dy: -event.panDelta.dy,
+      shiftPressed: fine,
+    );
+    if (effectiveDelta == 0.0) return;
+    final notches = _qScrollAccumulator.consume(
+      deltaPx: effectiveDelta,
+      isTrackpad: true,
+      fine: fine,
+      targetKey: bandIndex,
+      timestamp: _eventTimestamp(event),
+    );
+    if (notches != 0) {
+      _applyQScrollNotches(bandIndex, notches, fine: fine);
+    }
+  }
+
+  void _handleTrackpadPanZoomEnd() {
+    _qScrollAccumulator.reset();
+  }
+
+  void _handlePointerSignal(PointerSignalEvent event) {
+    if (!_isDesktopScrollPlatform ||
+        !widget.isInteractive ||
+        widget.onBandQChanged == null ||
+        event is! PointerScrollEvent) {
+      return;
+    }
+    final fine = HardwareKeyboard.instance.isShiftPressed;
+    final effectiveDelta = resolveMvaveEqScrollDelta(
+      dx: event.scrollDelta.dx,
+      dy: event.scrollDelta.dy,
+      shiftPressed: fine,
+    );
+    if (effectiveDelta == 0.0) {
+      return;
+    }
+    if (widget.shouldDeferWheelToPane?.call(event.position) == true) {
+      return;
+    }
+    final bandIndex = _hitTestNode(event.localPosition);
+    if (bandIndex == null) {
+      return;
+    }
+    final bands = decodeMvaveEqBands(widget.eqBlock);
+    final band = bands[bandIndex];
+    if (!band.supportsQ) {
+      return;
+    }
+    final isTrackpad = event.kind == PointerDeviceKind.trackpad;
+    final timestamp = _eventTimestamp(event);
+    widget.onWheelEventClaimed?.call(event);
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      if (!mounted || !widget.isInteractive) return;
+      final notches = _qScrollAccumulator.consume(
+        deltaPx: effectiveDelta,
+        isTrackpad: isTrackpad,
+        fine: fine,
+        targetKey: bandIndex,
+        timestamp: timestamp,
+      );
+      if (notches != 0) {
+        _applyQScrollNotches(bandIndex, notches, fine: fine);
+      }
+    });
+  }
+
+  bool _canPinchSelectedBandQ() {
+    if (!_isAndroidPinchPlatform ||
+        !widget.isInteractive ||
+        widget.onBandQChanged == null) {
+      return false;
+    }
+    final bands = decodeMvaveEqBands(widget.eqBlock);
+    final idx = _effectiveSelectedBandIndex;
+    if (idx < 0 || idx >= bands.length) {
+      return false;
+    }
+    return bands[idx].supportsQ;
+  }
+
+  void _handlePinchStart() {
+    if (!_canPinchSelectedBandQ()) return;
+    final bands = decodeMvaveEqBands(widget.eqBlock);
+    final idx = _effectiveSelectedBandIndex;
+    final band = bands[idx];
+    _pinchStartQ = band.q;
+    _lastPinchSentQTenths = band.qTenths;
+    setState(() => _pinchingBandIndex = idx);
+  }
+
+  void _handlePinchUpdate(double scale) {
+    final bandIndex = _pinchingBandIndex;
+    final startQ = _pinchStartQ;
+    if (!_isAndroidPinchPlatform ||
+        !widget.isInteractive ||
+        bandIndex == null ||
+        startQ == null ||
+        !scale.isFinite ||
+        scale <= 0.0) {
+      return;
+    }
+    final nextQTenths = computeMvaveEqPinchQTenths(
+      startQ: startQ,
+      scale: scale,
+    );
+    if (nextQTenths != _lastPinchSentQTenths) {
+      _lastPinchSentQTenths = nextQTenths;
+      widget.onBandQChanged?.call(bandIndex, nextQTenths);
+    }
+  }
+
+  void _handlePinchEnd() {
+    _pinchStartQ = null;
+    _lastPinchSentQTenths = null;
+    if (mounted && _pinchingBandIndex != null) {
+      setState(() => _pinchingBandIndex = null);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -190,48 +441,88 @@ class _MvaveEqGraphState extends State<MvaveEqGraph> {
               Positioned.fill(
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(9),
-                  child: RawGestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    gestures: <Type, GestureRecognizerFactory>{
-                      _EqNodeDragRecognizer:
-                          GestureRecognizerFactoryWithHandlers<
-                              _EqNodeDragRecognizer>(
-                        () => _EqNodeDragRecognizer(),
-                        (instance) {
-                          instance
-                            ..hitTestBand = _hitTestNode
-                            ..onNodeDown = (bandIndex, pos) {
-                              setState(() => _draggingBandIndex = bandIndex);
-                              widget.onBandSelected(bandIndex);
-                            }
-                            ..onNodeMove = (bandIndex, pos) {
-                              _applyDragPosition(bandIndex, pos);
-                            }
-                            ..onNodeUp = (bandIndex) {
-                              if (mounted) {
-                                setState(() => _draggingBandIndex = null);
-                              }
-                            };
+                  child: MouseRegion(
+                    cursor: _cursorForState(),
+                    onHover: _isDesktopScrollPlatform ? _handleHover : null,
+                    onExit: _isDesktopScrollPlatform ? _handleHoverExit : null,
+                    child: Listener(
+                      behavior: HitTestBehavior.opaque,
+                      onPointerSignal: _handlePointerSignal,
+                      child: RawGestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        gestures: <Type, GestureRecognizerFactory>{
+                          _EqGraphGestureRecognizer:
+                              GestureRecognizerFactoryWithHandlers<
+                                  _EqGraphGestureRecognizer>(
+                            () => _EqGraphGestureRecognizer(),
+                            (instance) {
+                              instance
+                                ..hitTestBand = _hitTestNode
+                                ..enablePinch = _isAndroidPinchPlatform
+                                ..canPinchQ = _canPinchSelectedBandQ
+                                ..enableTrackpadPanZoom =
+                                    _isDesktopScrollPlatform
+                                ..hitTestTrackpadQBand = _hitTestTrackpadQBand
+                                ..onTrackpadPanZoomStart =
+                                    _handleTrackpadPanZoomStart
+                                ..onTrackpadPanZoomUpdate =
+                                    _handleTrackpadPanZoomUpdate
+                                ..onTrackpadPanZoomEnd =
+                                    _handleTrackpadPanZoomEnd
+                                ..onNodeDown = (bandIndex, pos) {
+                                  _pendingSelectedBandIndex = bandIndex;
+                                  setState(
+                                    () => _draggingBandIndex = bandIndex,
+                                  );
+                                  widget.onBandSelected(bandIndex);
+                                }
+                                ..onNodeMove = (bandIndex, pos) {
+                                  _applyDragPosition(bandIndex, pos);
+                                }
+                                ..onNodeUp = (bandIndex) {
+                                  if (mounted &&
+                                      _draggingBandIndex == bandIndex) {
+                                    setState(() => _draggingBandIndex = null);
+                                  }
+                                }
+                                ..onNodeDragCanceled = () {
+                                  if (mounted && _draggingBandIndex != null) {
+                                    setState(() => _draggingBandIndex = null);
+                                  }
+                                }
+                                ..onPinchStart = _handlePinchStart
+                                ..onPinchUpdate = _handlePinchUpdate
+                                ..onPinchEnd = _handlePinchEnd;
+                            },
+                          ),
                         },
-                      ),
-                    },
-                    child: RepaintBoundary(
-                      child: CustomPaint(
-                        key: const ValueKey<String>('mvave_eq_graph_canvas'),
-                        size: _lastSize,
-                        painter: _MvaveEqGraphPainter(
-                          bands: bands,
-                          curveData: curveData,
-                          eqEnabled: widget.eqEnabled,
-                          selectedBandIndex: widget.selectedBandIndex,
-                          draggingBandIndex: _draggingBandIndex,
-                          accentColor: scheme.primary,
-                          gridColor:
-                              scheme.outlineVariant.withValues(alpha: 0.28),
-                          zeroLineColor:
-                              scheme.onSurfaceVariant.withValues(alpha: 0.65),
-                          labelColor:
-                              scheme.onSurfaceVariant.withValues(alpha: 0.85),
+                        child: RepaintBoundary(
+                          child: CustomPaint(
+                            key: const ValueKey<String>(
+                              'mvave_eq_graph_canvas',
+                            ),
+                            size: _lastSize,
+                            painter: _MvaveEqGraphPainter(
+                              bands: bands,
+                              curveData: curveData,
+                              eqEnabled: widget.eqEnabled,
+                              selectedBandIndex: widget.selectedBandIndex,
+                              draggingBandIndex: _draggingBandIndex,
+                              hoveredBandIndex: _isDesktopScrollPlatform
+                                  ? _hoveredBandIndex
+                                  : null,
+                              pinchingBandIndex: _isAndroidPinchPlatform
+                                  ? _pinchingBandIndex
+                                  : null,
+                              accentColor: scheme.primary,
+                              gridColor:
+                                  scheme.outlineVariant.withValues(alpha: 0.28),
+                              zeroLineColor: scheme.onSurfaceVariant
+                                  .withValues(alpha: 0.65),
+                              labelColor: scheme.onSurfaceVariant
+                                  .withValues(alpha: 0.85),
+                            ),
+                          ),
                         ),
                       ),
                     ),
@@ -275,25 +566,117 @@ class _MvaveEqGraphState extends State<MvaveEqGraph> {
   }
 }
 
-/// Custom [OneSequenceGestureRecognizer] that immediately claims the pointer
-/// arena when touching one of the 9 EQ nodes so parent `ScrollView`s cannot
-/// steal horizontal or vertical drags.
-class _EqNodeDragRecognizer extends OneSequenceGestureRecognizer {
+/// Custom [OneSequenceGestureRecognizer] handling single-finger node drags on
+/// all platforms and two-finger pinch-to-Q on Android.
+///
+/// Immediately claims the pointer arena when touching one of the 9 EQ nodes so
+/// parent `ScrollView`s cannot steal horizontal or vertical drags. When
+/// [enablePinch] is true (Android) and a second finger touches down, any
+/// single-finger Freq/Gain drag is frozen until all fingers lift so nodes never
+/// jump on transition into or out of a pinch.
+class _EqGraphGestureRecognizer extends OneSequenceGestureRecognizer {
   int? Function(Offset localPosition)? hitTestBand;
+  bool enablePinch = false;
+  bool Function()? canPinchQ;
+  bool enableTrackpadPanZoom = false;
+  int? Function(Offset localPosition)? hitTestTrackpadQBand;
+  void Function(int bandIndex)? onTrackpadPanZoomStart;
+  void Function(int bandIndex, PointerPanZoomUpdateEvent event)?
+      onTrackpadPanZoomUpdate;
+  VoidCallback? onTrackpadPanZoomEnd;
   void Function(int bandIndex, Offset localPosition)? onNodeDown;
   void Function(int bandIndex, Offset localPosition)? onNodeMove;
   void Function(int bandIndex)? onNodeUp;
+  VoidCallback? onNodeDragCanceled;
+  VoidCallback? onPinchStart;
+  ValueChanged<double>? onPinchUpdate;
+  VoidCallback? onPinchEnd;
 
-  int? _activePointer;
+  final Map<int, Offset> _pointers = <int, Offset>{};
+  int? _activeDragPointer;
   int? _activeBandIndex;
+  int? _trackpadPanZoomPointer;
+  int? _trackpadPanZoomBandIndex;
+  bool _isPinching = false;
+  bool _pinchLockedUntilAllUp = false;
+  int? _pinchPointerA;
+  int? _pinchPointerB;
+  double _pinchStartDistance = 0.0;
+
+  @override
+  void addAllowedPointerPanZoom(PointerPanZoomStartEvent event) {
+    if (!enableTrackpadPanZoom ||
+        _trackpadPanZoomPointer != null ||
+        _activeDragPointer != null) {
+      return;
+    }
+    final bandIndex = hitTestTrackpadQBand?.call(event.localPosition);
+    if (bandIndex == null) {
+      return;
+    }
+    _trackpadPanZoomPointer = event.pointer;
+    _trackpadPanZoomBandIndex = bandIndex;
+    startTrackingPointer(event.pointer, event.transform);
+    resolve(GestureDisposition.accepted);
+    onTrackpadPanZoomStart?.call(bandIndex);
+  }
 
   @override
   void addAllowedPointer(PointerDownEvent event) {
-    final bandIndex = hitTestBand?.call(event.localPosition);
-    if (bandIndex == null || _activePointer != null) {
+    if (_trackpadPanZoomPointer != null) {
       return;
     }
-    _activePointer = event.pointer;
+    if (enablePinch) {
+      if (_pointers.isEmpty) {
+        final bandIndex = hitTestBand?.call(event.localPosition);
+        if (bandIndex != null) {
+          _pointers[event.pointer] = event.localPosition;
+          _activeDragPointer = event.pointer;
+          _activeBandIndex = bandIndex;
+          startTrackingPointer(event.pointer, event.transform);
+          resolve(GestureDisposition.accepted);
+          onNodeDown?.call(bandIndex, event.localPosition);
+        } else if (canPinchQ?.call() == true) {
+          // Track unresolved so a 1-finger vertical drag still lets a parent
+          // scrollable scroll, while a 2nd finger down can claim the arena.
+          _pointers[event.pointer] = event.localPosition;
+          startTrackingPointer(event.pointer, event.transform);
+        }
+        return;
+      }
+
+      // Second (or subsequent) finger down while at least one pointer is active.
+      _pointers[event.pointer] = event.localPosition;
+      startTrackingPointer(event.pointer, event.transform);
+
+      // Freeze single-finger Freq/Gain dragging until all fingers lift.
+      _pinchLockedUntilAllUp = true;
+      if (_activeBandIndex != null) {
+        _activeDragPointer = null;
+        _activeBandIndex = null;
+        onNodeDragCanceled?.call();
+      }
+
+      if (!_isPinching && _pointers.length == 2 && canPinchQ?.call() == true) {
+        final ids = _pointers.keys.toList(growable: false);
+        _pinchPointerA = ids[0];
+        _pinchPointerB = ids[1];
+        _pinchStartDistance =
+            (_pointers[_pinchPointerA!]! - _pointers[_pinchPointerB!]!)
+                .distance;
+        _isPinching = true;
+        resolve(GestureDisposition.accepted);
+        onPinchStart?.call();
+      }
+      return;
+    }
+
+    final bandIndex = hitTestBand?.call(event.localPosition);
+    if (bandIndex == null || _activeDragPointer != null) {
+      return;
+    }
+    _pointers[event.pointer] = event.localPosition;
+    _activeDragPointer = event.pointer;
     _activeBandIndex = bandIndex;
     startTrackingPointer(event.pointer, event.transform);
     resolve(GestureDisposition.accepted);
@@ -302,27 +685,126 @@ class _EqNodeDragRecognizer extends OneSequenceGestureRecognizer {
 
   @override
   void handleEvent(PointerEvent event) {
-    if (event.pointer != _activePointer) return;
-    final bandIndex = _activeBandIndex;
-    if (bandIndex == null) return;
+    if (event.pointer == _trackpadPanZoomPointer) {
+      final bandIndex = _trackpadPanZoomBandIndex;
+      if (event is PointerPanZoomUpdateEvent && bandIndex != null) {
+        onTrackpadPanZoomUpdate?.call(bandIndex, event);
+      } else if (event is PointerPanZoomEndEvent ||
+          event is PointerCancelEvent) {
+        stopTrackingPointer(event.pointer);
+        _trackpadPanZoomPointer = null;
+        _trackpadPanZoomBandIndex = null;
+        onTrackpadPanZoomEnd?.call();
+      }
+      return;
+    }
+
+    if (!_pointers.containsKey(event.pointer)) return;
 
     if (event is PointerMoveEvent) {
-      onNodeMove?.call(bandIndex, event.localPosition);
-    } else if (event is PointerUpEvent || event is PointerCancelEvent) {
-      stopTrackingPointer(event.pointer);
-      _activePointer = null;
+      _pointers[event.pointer] = event.localPosition;
+
+      if (_isPinching) {
+        final pA = _pinchPointerA;
+        final pB = _pinchPointerB;
+        if (pA != null &&
+            pB != null &&
+            _pointers.containsKey(pA) &&
+            _pointers.containsKey(pB)) {
+          final currentDist = (_pointers[pA]! - _pointers[pB]!).distance;
+          if (_pinchStartDistance < 1.0) {
+            if (currentDist >= 1.0) {
+              _pinchStartDistance = currentDist;
+            }
+          } else if (currentDist > 0.0) {
+            onPinchUpdate?.call(currentDist / _pinchStartDistance);
+          }
+        }
+        return;
+      }
+
+      if (!_pinchLockedUntilAllUp &&
+          event.pointer == _activeDragPointer &&
+          _activeBandIndex != null) {
+        onNodeMove?.call(_activeBandIndex!, event.localPosition);
+      }
+      return;
+    }
+
+    if (event is PointerUpEvent || event is PointerCancelEvent) {
+      _removePointer(event.pointer);
+    }
+  }
+
+  @override
+  void rejectGesture(int pointer) {
+    if (pointer == _trackpadPanZoomPointer) {
+      _trackpadPanZoomPointer = null;
+      _trackpadPanZoomBandIndex = null;
+      onTrackpadPanZoomEnd?.call();
+    }
+    _removePointer(pointer, fromReject: true);
+    super.rejectGesture(pointer);
+  }
+
+  void _removePointer(int pointer, {bool fromReject = false}) {
+    if (!_pointers.containsKey(pointer)) return;
+    _pointers.remove(pointer);
+    if (!fromReject) {
+      stopTrackingPointer(pointer);
+    }
+
+    if (_isPinching &&
+        (pointer == _pinchPointerA ||
+            pointer == _pinchPointerB ||
+            _pointers.length < 2)) {
+      _isPinching = false;
+      _pinchPointerA = null;
+      _pinchPointerB = null;
+      _pinchStartDistance = 0.0;
+      onPinchEnd?.call();
+    }
+
+    if (pointer == _activeDragPointer) {
+      final endedBand = _activeBandIndex;
+      _activeDragPointer = null;
       _activeBandIndex = null;
-      onNodeUp?.call(bandIndex);
+      if (endedBand != null) {
+        onNodeUp?.call(endedBand);
+      }
+    }
+
+    if (_pointers.isEmpty) {
+      _pinchLockedUntilAllUp = false;
     }
   }
 
   @override
   void didStopTrackingLastPointer(int pointer) {
-    // Cleanup handled in handleEvent.
+    if (_trackpadPanZoomPointer != null) {
+      _trackpadPanZoomPointer = null;
+      _trackpadPanZoomBandIndex = null;
+      onTrackpadPanZoomEnd?.call();
+    }
+    if (_isPinching) {
+      _isPinching = false;
+      _pinchPointerA = null;
+      _pinchPointerB = null;
+      _pinchStartDistance = 0.0;
+      onPinchEnd?.call();
+    }
+    if (_activeBandIndex != null) {
+      final endedBand = _activeBandIndex!;
+      _activeDragPointer = null;
+      _activeBandIndex = null;
+      onNodeUp?.call(endedBand);
+    }
+    _pointers.clear();
+    _pinchLockedUntilAllUp = false;
   }
 
   @override
-  String get debugDescription => 'mvave_eq_node_drag';
+  String get debugDescription => 'mvave_eq_graph_gesture';
 }
 
 class _MvaveEqGraphPainter extends CustomPainter {
@@ -332,6 +814,8 @@ class _MvaveEqGraphPainter extends CustomPainter {
     required this.eqEnabled,
     required this.selectedBandIndex,
     required this.draggingBandIndex,
+    required this.hoveredBandIndex,
+    required this.pinchingBandIndex,
     required this.accentColor,
     required this.gridColor,
     required this.zeroLineColor,
@@ -343,6 +827,8 @@ class _MvaveEqGraphPainter extends CustomPainter {
   final bool eqEnabled;
   final int selectedBandIndex;
   final int? draggingBandIndex;
+  final int? hoveredBandIndex;
+  final int? pinchingBandIndex;
   final Color accentColor;
   final Color gridColor;
   final Color zeroLineColor;
@@ -521,19 +1007,42 @@ class _MvaveEqGraphPainter extends CustomPainter {
         final center = MvaveEqGraph.nodePosition(band, plotRect);
         final color = mvaveEqBandColors[band.index % mvaveEqBandColors.length];
         final isDragging = draggingBandIndex == band.index;
+        final isPinching = pinchingBandIndex == band.index;
+        final isHovered = hoveredBandIndex == band.index;
+        final isActive = isDragging || isPinching;
         final alpha = band.enabled ? (eqEnabled ? 1.0 : 0.65) : 0.35;
 
-        if (isSelected) {
+        if (isHovered && !isActive && !isSelected) {
           canvas.drawCircle(
             center,
-            isDragging ? 18.0 : 15.0,
+            12.5,
             Paint()
-              ..color = color.withValues(alpha: band.enabled ? 0.25 : 0.14)
+              ..color = color.withValues(alpha: band.enabled ? 0.16 : 0.08)
               ..style = PaintingStyle.fill,
           );
           canvas.drawCircle(
             center,
-            isDragging ? 12.5 : 11.0,
+            10.5,
+            Paint()
+              ..color = color.withValues(alpha: band.enabled ? 0.72 : 0.38)
+              ..strokeWidth = 1.5
+              ..style = PaintingStyle.stroke,
+          );
+        }
+
+        if (isSelected) {
+          canvas.drawCircle(
+            center,
+            isActive ? 18.0 : (isHovered ? 17.0 : 15.0),
+            Paint()
+              ..color = color.withValues(
+                alpha: band.enabled ? (isHovered ? 0.30 : 0.25) : 0.14,
+              )
+              ..style = PaintingStyle.fill,
+          );
+          canvas.drawCircle(
+            center,
+            isActive ? 12.5 : (isHovered ? 12.0 : 11.0),
             Paint()
               ..color = Colors.white.withValues(alpha: alpha)
               ..strokeWidth = 2.0
@@ -605,6 +1114,8 @@ class _MvaveEqGraphPainter extends CustomPainter {
     return oldDelegate.eqEnabled != eqEnabled ||
         oldDelegate.selectedBandIndex != selectedBandIndex ||
         oldDelegate.draggingBandIndex != draggingBandIndex ||
+        oldDelegate.hoveredBandIndex != hoveredBandIndex ||
+        oldDelegate.pinchingBandIndex != pinchingBandIndex ||
         oldDelegate.bands != bands ||
         oldDelegate.curveData != curveData ||
         oldDelegate.accentColor != accentColor;

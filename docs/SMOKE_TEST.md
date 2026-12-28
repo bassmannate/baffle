@@ -1,4 +1,4 @@
-# Baffle v0.6.0 Beta Smoke-Test Checklist
+# Baffle v0.6.1 Beta Smoke-Test Checklist
 
 Use this copy-friendly checklist to verify release artifacts across Linux, Windows, Android, and physical IR loader hardware. Report issues using the [Bug Report Template](#bug-report-template) below and attach diagnostic logs from **About (`i`) → Copy Logs to Clipboard** or **Save Log File (.log)**.
 
@@ -6,12 +6,12 @@ Use this copy-friendly checklist to verify release artifacts across Linux, Windo
 
 ## 1. Desktop Linux (`Baffle-<version>-x86_64.AppImage` & `baffle-linux-x64-<version>.tar.gz`)
 
-- [ ] **AppImage Quick Check (`Baffle-<version>-x86_64.AppImage`)**: Verify checksum against `SHA256SUMS.txt`, run `chmod +x Baffle-0.6.0-x86_64.AppImage && ./Baffle-0.6.0-x86_64.AppImage` (or with `APPIMAGE_EXTRACT_AND_RUN=1` if FUSE is unavailable), and confirm:
-  - App launches cleanly and **About (`i`)** displays `v0.6.0+5`.
+- [ ] **AppImage Quick Check (`Baffle-<version>-x86_64.AppImage`)**: Verify checksum against `SHA256SUMS.txt`, run `chmod +x Baffle-0.6.1-x86_64.AppImage && ./Baffle-0.6.1-x86_64.AppImage` (or with `APPIMAGE_EXTRACT_AND_RUN=1` if FUSE is unavailable), and confirm:
+  - App launches cleanly and **About (`i`)** displays `v0.6.1+6`.
   - Drag-and-drop a `.wav` file onto the window imports into the next open slot.
   - **Add WAVs...** opens the host `zenity`/`kdialog` dialog cleanly (verifying unmodified `PATH` in `AppRun`).
   - USB drive scan and live hotplug detection work when connecting/disconnecting a SonicIR or test USB drive.
-- [ ] **Tarball Extract & Launch**: Verify checksum against `SHA256SUMS.txt`, extract with `tar -xzf baffle-linux-x64-<version>.tar.gz`, and launch `./baffle` from the extracted folder. Confirm **About (`i`)** displays `v0.6.0+5`.
+- [ ] **Tarball Extract & Launch**: Verify checksum against `SHA256SUMS.txt`, extract with `tar -xzf baffle-linux-x64-<version>.tar.gz`, and launch `./baffle` from the extracted folder. Confirm **About (`i`)** displays `v0.6.1+6`.
 - [ ] **Native Pickers (`zenity` / `kdialog`)**: Test **Browse Folder...**, **Add WAVs...**, **Import Folder...**, and per-slot assign/replace. Verify `zenity` (or `kdialog` fallback) opens cleanly.
 - [ ] **Cancel Is Not an Error**: Cancel each native file/folder dialog and verify Baffle returns cleanly without displaying an error snackbar or corrupting existing slots.
 - [ ] **Drag-and-Drop — Spaces in Filename**: Drag a `.wav` file containing spaces (e.g., `My 4x12 V30.wav`) onto the window; verify it loads into the next open slot without percent-encoding artifacts (`%20`).
@@ -32,7 +32,7 @@ Use this copy-friendly checklist to verify release artifacts across Linux, Windo
 
 ## 2. Desktop Windows (`baffle-windows-x64-<version>.zip`)
 
-- [ ] **Extract & Launch (No Missing DLLs)**: Verify checksum against `SHA256SUMS.txt`, extract the `.zip` archive to a normal user folder, and launch `baffle.exe`. Confirm it starts cleanly without missing VCRUNTIME/DLL dialogs and shows `v0.6.0+5` in **About (`i`)**.
+- [ ] **Extract & Launch (No Missing DLLs)**: Verify checksum against `SHA256SUMS.txt`, extract the `.zip` archive to a normal user folder, and launch `baffle.exe`. Confirm it starts cleanly without missing VCRUNTIME/DLL dialogs and shows `v0.6.1+6` in **About (`i`)**.
 - [ ] **PowerShell `-STA` File & Folder Dialogs**: Test **Browse Folder...**, **Add WAVs...**, **Import Folder...**, and per-slot assign/replace. Verify Unicode paths/spaces work and canceling a dialog does not raise an error.
 - [ ] **Win32 `WM_DROPFILES` Drag-and-Drop**: Drag `.wav` files (including names with spaces), a folder of `.wav` files, and a mixed `.wav` + non-WAV selection from File Explorer onto the Baffle window; verify import behavior and modal-open guard match Linux.
   - *UIPI Note*: Standard Windows User Interface Privilege Isolation (UIPI) blocks drag-and-drop from an elevated (Administrator) File Explorer window into a non-elevated Baffle process. Confirm testing is done with both Explorer and Baffle running at standard user privilege.
@@ -43,7 +43,7 @@ Use this copy-friendly checklist to verify release artifacts across Linux, Windo
 
 ## 3. Android (`baffle-android-<version>.apk`)
 
-- [ ] **Install APK**: Verify checksum against `SHA256SUMS.txt` and sideload `baffle-android-<version>.apk` onto an Android device *(release-tagged APKs are signed with the project release keystore; non-tag CI artifacts fall back to debug signing)*. Confirm **About (`i`)** displays `v0.6.0+5`.
+- [ ] **Install APK**: Verify checksum against `SHA256SUMS.txt` and sideload `baffle-android-<version>.apk` onto an Android device *(release-tagged APKs are signed with the project release keystore; non-tag CI artifacts fall back to debug signing)*. Confirm **About (`i`)** displays `v0.6.1+6`.
 - [ ] **SAF USB-OTG Drive Permission & Sync**: Connect a SonicIR pedal (or FAT32 test USB drive) via USB-OTG, tap **Select SonicIR USB Drive (SAF)**, grant folder access, scan slots, sync changes, and confirm `FILELIST` is removed and `_baffle_backup/` is written over SAF. Test **Change Drive** and **Disconnect SAF**.
 - [ ] **System WAV Picker**: Import `.wav` files via the Android system picker (`ACTION_OPEN_DOCUMENT`) into open slots and per-slot assign/replace; confirm cancel does not trigger an error.
 - [ ] **Narrow-Screen Overflow Check**: Inspect the main screen in portrait mode (including expanded **Tone Shaping**, **Sync Preview**, **Rig Banks**, and **About & Diagnostics** dialogs) and verify there are no RenderFlex overflow stripes or clipped action buttons.
@@ -153,6 +153,10 @@ Referenced from MIT-licensed [mvave-irbox-tools](https://github.com/marco-jardim
 - [x] **2D EQ Graph & Interaction**: Connected M-Vave IR Box (`IR-BOX_010`) — 9-band 2D EQ graph renders cleanly and functions correctly (chips, nodes, sliders, and controls).
 - [x] **Save EQ & Reboot Persistence**: Saved EQ curve persists after pedal reboot and reloads cleanly in Baffle.
 - [ ] **Live Audio Listening Pass**: Play an instrument through the pedal while toggling **EQ On** (`Refresh(1)`), dragging nodes/sliders with **Live Preview** (`Refresh(2)`), clicking **Revert**, and confirming audible tone changes match the curve.
+- [ ] **Desktop EQ Slider Scroll-Wheel & Touchpad Control (Linux & Windows — v0.6.1)**: Hover over the Frequency, Gain (`0.5 dB` steps), and Q sliders on an editable peaking band and test both mouse wheel and two-finger touchpad scroll up (increase) and down (decrease). Confirm smooth clamping at min/max, parent pane stays stationary while scrolling an enabled slider, locked/disabled/non-editable sliders (e.g., HPF Gain/Q) ignore scroll/pan-zoom and pass through to the parent pane, and **Live Preview** coalesces rapid ticks without flooding USB-MIDI.
+- [ ] **Desktop EQ Graph Hover + Scroll-Wheel / Touchpad Q (Linux & Windows — v0.6.1)**: Hover over a peaking band node (`Peak 1–5`, bands `3–7`) on the 2D EQ graph (confirming subtle hover highlight/cursor) and scroll up with mouse wheel or two-finger touchpad (higher Q / narrower bell) and down (lower Q / wider bell). Confirm an unselected peaking node becomes selected and syncs chips/sliders, Freq/Gain does not drift during touchpad scrolling, parent pane stays stationary, scrolling over non-Q bands (`HPF`, `Low Shelf`, `High Shelf`, `LPF`) or empty graph space passes through to scroll the pane cleanly, and `0x1C15` stays preserved on Save.
+- [ ] **Desktop Shift + Scroll Fine Adjustment (Linux & Windows — v0.6.1)**: Hold **Shift** while scrolling (mouse wheel and two-finger touchpad) over Frequency (`~1.4%`, min `±1 Hz`), Gain (`±0.1 dB`), Q slider (exact `±0.1`), and a hovered peaking graph node (exact `±0.1`). Verify scroll direction remains consistent even if the OS/window manager remaps Shift+scroll to the horizontal axis (`dx < 0` increases, `dx > 0` decreases).
+- [ ] **Android Two-Finger Pinch-to-Q (Android — v0.6.1)**: Select a peaking band (`Peak 1–5`) on Android and pinch two fingers together on the 2D EQ graph (increases Q / narrows bell) or spread fingers apart (decreases Q / widens bell). Confirm clamping at `Q 0.1..16.0`, Frequency and Gain remain frozen during the pinch and after lifting one finger until all fingers lift, fresh single-finger tap-to-select and drag (Freq/Gain) continue working identically, and non-Q bands (`HPF`, `Low Shelf`, `High Shelf`, `LPF`) cleanly ignore pinches.
 
 ### 5H. Pending Cross-Platform M-Vave Smoke Tests
 
@@ -161,14 +165,14 @@ Referenced from MIT-licensed [mvave-irbox-tools](https://github.com/marco-jardim
 
 ---
 
-## 6. `v0.6.0` Prerelease Verification Checklist
+## 6. `v0.6.1` Prerelease Verification Checklist
 
-Use this quick checklist once the `v0.6.0` GitHub prerelease is published:
+Use this quick checklist once the `v0.6.1` GitHub prerelease is published:
 
-- [ ] **Download & Verify Checksums**: Download `SHA256SUMS.txt` and target artifacts (`Baffle-0.6.0-x86_64.AppImage`, `baffle-linux-x64-v0.6.0.tar.gz`, `baffle-windows-x64-v0.6.0.zip`, `baffle-android-v0.6.0.apk`) from the [GitHub Releases page](https://github.com/bassmannate/baffle/releases) and verify SHA-256 checksums (`sha256sum --ignore-missing -c SHA256SUMS.txt` or PowerShell `Get-FileHash`).
-- [ ] **Linux AppImage / Tarball Sanity Check**: Launch `Baffle-0.6.0-x86_64.AppImage` (confirm **About (`i`)** displays `v0.6.0+5`), verify custom app icon, wide-desktop short-window scrolling, and M-Vave 9-band EQ live audio listening pass / dual-device conflict dialog / SonicIR restore when hardware is on hand.
-- [ ] **Windows `.zip` + WinMM Runtime Check** *(when convenient)*: Extract `baffle-windows-x64-v0.6.0.zip`, launch `baffle.exe` (`v0.6.0+5`), verify PowerShell `-STA` pickers, non-elevated `WM_DROPFILES` drag-and-drop, and M-Vave IR Box over WinMM USB-MIDI (including `512` B reads via **Read Benchmark** and 32-slot backup).
-- [ ] **Android `.apk` + SAF & `MidiManager` Runtime Check** *(when convenient)*: Sideload release-signed `baffle-android-v0.6.0.apk` (`v0.6.0+5`), verify adaptive icon, SonicIR USB-OTG SAF drive sync/restore + narrow-screen layout, and M-Vave IR Box over USB-OTG Android `MidiManager` (including `512` B reads via **Read Benchmark**).
+- [ ] **Download & Verify Checksums**: Download `SHA256SUMS.txt` and target artifacts (`Baffle-0.6.1-x86_64.AppImage`, `baffle-linux-x64-v0.6.1.tar.gz`, `baffle-windows-x64-v0.6.1.zip`, `baffle-android-v0.6.1.apk`) from the [GitHub Releases page](https://github.com/bassmannate/baffle/releases) and verify SHA-256 checksums (`sha256sum --ignore-missing -c SHA256SUMS.txt` or PowerShell `Get-FileHash`).
+- [ ] **Linux AppImage / Tarball Sanity Check**: Launch `Baffle-0.6.1-x86_64.AppImage` (confirm **About (`i`)** displays `v0.6.1+6`), verify custom app icon, wide-desktop short-window scrolling, M-Vave 9-band EQ slider wheel & hover-node Q adjustment, and live audio listening pass / dual-device conflict dialog / SonicIR restore when hardware is on hand.
+- [ ] **Windows `.zip` + WinMM Runtime Check** *(when convenient)*: Extract `baffle-windows-x64-v0.6.1.zip`, launch `baffle.exe` (`v0.6.1+6`), verify PowerShell `-STA` pickers, non-elevated `WM_DROPFILES` drag-and-drop, M-Vave IR Box over WinMM USB-MIDI (including `512` B reads via **Read Benchmark** and 32-slot backup), and EQ slider wheel & hover-node Q controls.
+- [ ] **Android `.apk` + SAF & `MidiManager` Runtime Check** *(when convenient)*: Sideload release-signed `baffle-android-v0.6.1.apk` (`v0.6.1+6`), verify adaptive icon, SonicIR USB-OTG SAF drive sync/restore + narrow-screen layout, M-Vave IR Box over USB-OTG Android `MidiManager` (including `512` B reads via **Read Benchmark**), and two-finger pinch-to-Q on the 2D EQ graph.
 
 ---
 
@@ -181,7 +185,7 @@ Copy and fill out this template when opening a GitHub issue:
 <!-- Brief description of the issue -->
 
 ### Environment
-- **Baffle Version**: v0.6.0+5 (check About `i`)
+- **Baffle Version**: v0.6.1+6 (check About `i`)
 - **Platform & OS Version**: <!-- e.g., Ubuntu 24.04 x64 / Windows 11 23H2 / Android 14 -->
 - **Artifact / Install Source**: <!-- e.g., GitHub Release .AppImage / .tar.gz / .zip / .apk / local build -->
 - **Hardware Pedal (if applicable)**: <!-- e.g., Sonicake SonicIR / Staging folder only -->

@@ -200,6 +200,36 @@
   - Android runtime (including `512` B reads)
 - [x] **Pre-Existing Deferred Android Build Warnings**: `AGP 9` deprecation notices and `MidiBridge.kt:376 registerDeviceCallback` deprecation remain documented and deferred (no behavior changes in release prep).
 
+## v0.6.1 (`0.6.1+6`): M-Vave 9-Band EQ Interaction Enhancements *(Complete — Linux Mint Verified)*
+- [x] **Desktop Mouse-Wheel & Touchpad Scroll Control on EQ Sliders (Linux & Windows)** (`lib/midi/mvave_eq_model.dart`, `lib/ui/widgets/mvave_eq_editor.dart`):
+  - Gated strictly on `defaultTargetPlatform == TargetPlatform.linux || defaultTargetPlatform == TargetPlatform.windows` (no hardcoded `dart:io` `Platform` checks).
+  - Handles BOTH desktop scroll paths: `Listener(onPointerSignal: ...)` claiming enabled/editable `PointerScrollEvent`s via `GestureBinding.instance.pointerSignalResolver.register`, AND a dedicated `_TrackpadPanZoomRecognizer` claiming `PointerPanZoomStartEvent`/`Update`/`End` in the gesture arena so two-finger touchpad scrolling over enabled sliders adjusts values without scrolling the parent pane (while disabled/locked/busy/non-editable controls pass both wheel and trackpad gestures through cleanly).
+  - Smooth per-control `MvaveEqScrollAccumulator` (`32 px` threshold, `>= 40 px` immediate discrete mouse-wheel threshold, resets on direction reversal, band/target change, Shift-state change, or idle gap `> 250 ms`, capped at `3` notches/event with overflow clear) plus active pane-scroll deferral guard (`300 ms` / `4 px`) that never drops continuous streams started on a slider or Q-editable node.
+  - Smooth, bounded step sizing: normalized log steps for Frequency (`0.02` norm/notch, `±1 Hz` floor) and Q (`0.04` norm/notch, `±0.1` floor), `0.5 dB` (`5` tenths dB/notch) for Gain.
+  - Reuses the existing `onBandChanged` / `MvaveEqPreviewThrottler` / dirty-tracking pipeline (`Refresh(2)`/`Refresh(1)`, `0x1C15` preserved verbatim, unsaved-edit poll deferral intact).
+- [x] **Desktop Hover + Scroll-Wheel / Touchpad Q Adjustment on 2D EQ Graph Nodes (Linux & Windows)** (`lib/ui/widgets/mvave_eq_graph.dart`, `lib/ui/widgets/mvave_eq_editor.dart`):
+  - Tracks hover using the exact existing `24 px` node hit-test (`_hitTestNode`) with subtle hover ring highlight and grab cursor.
+  - Both mouse-wheel / smooth `PointerScrollEvent` and trackpad `PointerPanZoom*` over peaking band nodes (`Peak 1–5`, indices `2..6`, `band.supportsQ == true`) adjust Q (`0.1..16.0`), select the targeted node if unselected to keep chips/sliders synchronized, keep single-pointer Freq/Gain dragging frozen during trackpad pan-zoom, and keep the parent scroll pane stationary.
+  - Non-Q bands (`Band 1 · HPF`, `Band 2 · Low Shelf`, `Band 8 · High Shelf`, `Band 9 · LPF`) and off-node empty graph space do not intercept scroll or pan-zoom events so normal pane scrolling continues uninterrupted.
+- [x] **Shift + Scroll Fine Adjustment (Linux & Windows, Mouse Wheel & Touchpad)** (`lib/midi/mvave_eq_model.dart`, `lib/ui/widgets/mvave_eq_editor.dart`, `lib/ui/widgets/mvave_eq_graph.dart`):
+  - Detects Shift via `HardwareKeyboard.instance.isShiftPressed` and handles OS horizontal-axis remapping (`resolveMvaveEqScrollDelta`: falls back to `dx` when `dy` is `0` or `< |dx| * 0.25`, matching `dx < 0` increase / `dx > 0` decrease for both `PointerScrollEvent` and inverted `PointerPanZoomUpdateEvent.panDelta`).
+  - Fine step sizes (`fine: true`): Frequency `0.002` normalized log-span (~1.4%, `±1 Hz` minimum), Gain `0.1 dB` (`1` tenth, exact hardware minimum), and Q exact `±0.1` (`1` raw unit, exact hardware minimum), cleanly clamped at valid bounds.
+- [x] **Android Two-Finger Pinch-to-Q on 2D EQ Graph** (`lib/ui/widgets/mvave_eq_graph.dart`, `lib/midi/mvave_eq_model.dart`):
+  - Gated strictly on `defaultTargetPlatform == TargetPlatform.android` (untouched by desktop touchpad/Shift enhancements).
+  - Captures `startQ` on two-finger pinch start and computes `newQ = (startQ / scale).clamp(0.1, 16.0)` quantized to tenths (`1..160`), freezing single-finger Freq/Gain drag immediately on second-finger touchdown and keeping it frozen after one finger lifts until all fingers lift (requiring a fresh single-finger gesture before dragging Freq/Gain again).
+  - Cleanly ignores pinches when no band is selected, when the selected band has no editable Q, or when controls are locked/busy; single-finger tap-to-select and 2D drag remain unchanged across all platforms.
+- [x] **Version Bump, Docs & Verification**:
+  - Version bumped to `0.6.1+6` in `pubspec.yaml` and `lib/core/app_info.dart` (strictly zero third-party runtime dependencies; wide-desktop `Expanded` two-pane layout from `593eed9` preserved).
+  - Added 6 pure-Dart unit tests in `test/midi/mvave_eq_test.dart` and 20 platform-variant widget test runs across 12 tests in `test/ui/mvave_eq_interactions_test.dart`.
+  - Verified locally: `flutter analyze` (0 issues), `flutter test` (**239 passing**, including unmodified `1280x540` wide-desktop scroll regression test), and `flutter build linux --release`.
+  - **Linux Mint Hardware Verification Passed**: Mouse wheel, touchpad two-finger scroll (sliders and hovered Peak 1–5 Q nodes), and Shift + scroll fine adjustment verified on Linux Mint, including desktop pane-scroll passthrough/isolation.
+  - **Deferred Hardware Checks Remaining**:
+    - Windows runtime testing (including WinMM `512` B reads via **Read Benchmark**, EQ mouse wheel, touchpad scroll, and Shift + scroll)
+    - Android runtime testing (including `MidiManager` `512` B reads via **Read Benchmark** and EQ two-finger pinch-to-Q)
+    - M-Vave 9-band EQ live audio listening pass (Linux)
+    - Dual-device SonicIR + M-Vave conflict dialog (Linux)
+    - SonicIR physical restore / power-cycle check (Linux)
+
 ## Milestone 6 Candidates *(Completed / Post-v0.6.0)*
 - [x] **Custom Cross-Platform App Icons** *(Completed in Milestone 6A above)*.
 - [x] **Android Release Keystore Signing** *(Completed in Milestone 6C above)*.

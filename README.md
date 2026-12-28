@@ -16,8 +16,8 @@ Available artifacts per release:
 
 ## Supported Hardware Targets
 
-- **Sonicake SonicIR** *(Hardware-verified · v0.6.0 beta target)*: USB mass storage, 11 dial slots (`01 `–`11 `), 44.1 kHz / 24-bit / mono uncompressed PCM WAV, 1024 samples (`3,116` bytes), automatic `FILELIST` re-index cleanup, optional pre-baked HPF/LPF/3-band EQ tone shaping, and one-click `_baffle_backup/` Restore.
-- **M-Vave IR Box** *(Live-verified on Linux Mint · v0.6.0 beta target)*: USB-MIDI 1.0 SysEx protocol (`4353:4b4d` `"SINCO"`, no USB mass storage; 32 slots, 44.1 kHz / 24-bit / mono / 2,048-sample IRs in 8,192-byte preset blocks) with zero-dependency native bridges (Linux ALSA RawMIDI, Windows WinMM, Android `MidiManager`), hard safety refusals (`MvaveSafetyGuard`), USB-MIDI read/inspect (`512` B default read chunk size with `128` B fallback), verified 32-slot local CRC32 backup (verified in ~5 seconds on Linux Mint at `512` B), backup-gated single-slot IR write with mandatory post-save raw-flash read-back verification, single-slot Restore from verified backup, and live 9-band parametric EQ editing (interactive 2D node graph, color-coordinated band chips, selected-band sliders, throttled `Refresh(2)`/`Refresh(1)` RAM preview, Revert, and backup-gated Save + read-back verification preserving `0x1C15` verbatim; *2D EQ UI and reboot persistence verified on Linux Mint — live audio listening pass pending*). BLE and bulk 32-slot restore remain deferred. *(Windows WinMM and Android `MidiManager` compile cleanly in GitHub Actions CI; hands-on runtime hardware tests on Windows and Android remain pending.)*
+- **Sonicake SonicIR** *(Hardware-verified · v0.6.1 beta target)*: USB mass storage, 11 dial slots (`01 `–`11 `), 44.1 kHz / 24-bit / mono uncompressed PCM WAV, 1024 samples (`3,116` bytes), automatic `FILELIST` re-index cleanup, optional pre-baked HPF/LPF/3-band EQ tone shaping, and one-click `_baffle_backup/` Restore.
+- **M-Vave IR Box** *(Live-verified on Linux Mint · v0.6.1 beta target)*: USB-MIDI 1.0 SysEx protocol (`4353:4b4d` `"SINCO"`, no USB mass storage; 32 slots, 44.1 kHz / 24-bit / mono / 2,048-sample IRs in 8,192-byte preset blocks) with zero-dependency native bridges (Linux ALSA RawMIDI, Windows WinMM, Android `MidiManager`), hard safety refusals (`MvaveSafetyGuard`), USB-MIDI read/inspect (`512` B default read chunk size with `128` B fallback), verified 32-slot local CRC32 backup (verified in ~5 seconds on Linux Mint at `512` B), backup-gated single-slot IR write with mandatory post-save raw-flash read-back verification, single-slot Restore from verified backup, and live 9-band parametric EQ editing (interactive 2D node graph, color-coordinated band chips, selected-band sliders with Linux/Windows scroll-wheel control, desktop hover + scroll-wheel Q adjustment on peaking graph nodes, Android two-finger pinch-to-Q, throttled `Refresh(2)`/`Refresh(1)` RAM preview, Revert, and backup-gated Save + read-back verification preserving `0x1C15` verbatim; *2D EQ UI and reboot persistence verified on Linux Mint — live audio listening pass and v0.6.1 interaction hardware verification pending*). BLE and bulk 32-slot restore remain deferred. *(Windows WinMM and Android `MidiManager` compile cleanly in GitHub Actions CI; hands-on runtime hardware tests on Windows and Android remain pending.)*
 
 ## Zero-Dependency Architecture
 
@@ -69,8 +69,10 @@ See [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) for architecture rules and [SPEC.md
 
 5. **M-Vave IR Box Live 9-Band Parametric EQ Editor**:
    - Interactive pure-Flutter 2D frequency-response graph (log `20 Hz–20 kHz` X-axis, `±12 dB` Y-axis) with 9 color-coordinated draggable nodes, 9 matching selector chips below the graph, and selected-band enable/bypass + Frequency, Gain, and Q sliders.
+   - **Desktop Scroll-Wheel & Touchpad Controls (Linux & Windows)**: Scroll up/down with a mouse wheel or two-finger touchpad scroll directly over the enabled Frequency, Gain (`0.5 dB` per notch), or Q sliders without scrolling the parent pane; hover/target any peaking band node (`Peak 1–5`, bands `3–7`) on the 2D EQ graph and scroll up/down to adjust Q (narrower/wider bell, automatically selecting the node) while off-node and non-Q-editable band (`HPF`, `Low Shelf`, `High Shelf`, `LPF`) scrolls pass through normally. Hold **Shift + scroll** (mouse wheel or touchpad, including OS horizontal-axis remapping) for fine adjustment (`~1.4%` / `±1 Hz` min Frequency, `±0.1 dB` Gain, and exact `±0.1` Q).
+   - **Android Two-Finger Pinch-to-Q**: Pinch two fingers together on the 2D EQ graph to increase Q (narrower peak) or spread them apart to decrease Q (wider bell) for the currently selected peaking band (`Peak 1–5`), freezing single-finger Freq/Gain drag until all fingers lift so nodes never jump on pinch transitions.
    - Reuses pure-Dart RBJ biquad math (`lib/dsp/biquad_filter.dart` / `biquad_response.dart`), enforces the verified 40-byte `0x1C00..0x1C27` layout while preserving reserved byte `0x1C15` verbatim, and gates RAM preview/flash Save behind a verified 32-slot backup.
-   - Live RAM preview coalesces rapid drags via `MvaveEqPreviewThrottler` (`Refresh(2)` for EQ bands, `Refresh(1)` for global `eq_on`), with **Revert** and dry-run **Save EQ to Slot** + raw-flash read-back verification. Unsaved EQ edits defer coordinator hotplug polls until saved or reverted.
+   - Live RAM preview coalesces rapid drags, wheel ticks, and pinch updates via `MvaveEqPreviewThrottler` (`Refresh(2)` for EQ bands, `Refresh(1)` for global `eq_on`), with **Revert** and dry-run **Save EQ to Slot** + raw-flash read-back verification. Unsaved EQ edits defer coordinator hotplug polls until saved or reverted.
    - **Read-Only `readChunkSize` Benchmark**: Click **Read Benchmark** in the M-Vave toolbar (while connected, idle, and with no unsaved EQ edits) to benchmark candidate read chunk sizes (`128`, `192`, `240`, `256`, `384`, `512` B) against a `128` B baseline on a single 8,192-byte preset block using strictly read-only `0x23` commands (zero writes, saves, or refreshes), inspect byte-for-byte + CRC32 verification results, and copy a plain-text report. Production default `readChunkSize` is now `512` B (verified on Linux Mint `IR-BOX_010` at ~2.9x faster than `128` B with zero errors; Windows WinMM and Android `MidiManager` remain untested at `512` B — use **Read Benchmark** to verify on those platforms).
 
 6. **Local Rig Banks & Tester Diagnostics**:
@@ -90,21 +92,21 @@ Download `SHA256SUMS.txt` alongside your platform archive from the GitHub Releas
   ```
 - **Windows (PowerShell)**:
   ```powershell
-  Get-FileHash .\baffle-windows-x64-v0.6.0.zip -Algorithm SHA256
+  Get-FileHash .\baffle-windows-x64-v0.6.1.zip -Algorithm SHA256
   ```
   Compare the printed hash with the matching line in `SHA256SUMS.txt`.
 
 ### Install Release Artifacts
 - **Linux AppImage (`Baffle-<version>-x86_64.AppImage`)** *(recommended portable single-file executable)*:
   ```bash
-  chmod +x Baffle-0.6.0-x86_64.AppImage
-  ./Baffle-0.6.0-x86_64.AppImage
+  chmod +x Baffle-0.6.1-x86_64.AppImage
+  ./Baffle-0.6.1-x86_64.AppImage
   ```
-  *(Requires standard GTK3 runtime libraries; if FUSE is unavailable on your distro, run with `APPIMAGE_EXTRACT_AND_RUN=1 ./Baffle-0.6.0-x86_64.AppImage`. Install `zenity` or `kdialog` for native file/folder pickers.)*
+  *(Requires standard GTK3 runtime libraries; if FUSE is unavailable on your distro, run with `APPIMAGE_EXTRACT_AND_RUN=1 ./Baffle-0.6.1-x86_64.AppImage`. Install `zenity` or `kdialog` for native file/folder pickers.)*
 - **Linux Tarball (`baffle-linux-x64-<version>.tar.gz`)**:
   ```bash
-  tar -xzf baffle-linux-x64-v0.6.0.tar.gz
-  cd baffle-linux-x64-v0.6.0
+  tar -xzf baffle-linux-x64-v0.6.1.tar.gz
+  cd baffle-linux-x64-v0.6.1
   ./baffle
   ```
   *(Requires standard GTK3 runtime libraries; install `zenity` or `kdialog` for native file/folder pickers.)*
@@ -147,18 +149,20 @@ flutter test
 
 ## Current Status
 
-**Milestone 6 Complete — Ready for `v0.6.0` (`0.6.0+5`)**: Builds on released **`v0.5.0`** (`b2e5d6b`) with strictly **zero third-party runtime dependencies**:
+**`v0.6.1` (`0.6.1+6`) — M-Vave 9-Band EQ Interaction Enhancements *(Pending Hardware Verification)***: Builds on released **`v0.6.0`** (`104f2a6`) with strictly **zero third-party runtime dependencies**:
+- **v0.6.1 EQ Interaction Enhancements**: Added Linux/Windows mouse-wheel and two-finger touchpad scroll control on EQ Frequency, Gain (`0.5 dB` step), and Q sliders (with parent-pane scroll isolation, smooth trackpad delta accumulation, and active pane-scroll deferral), Linux/Windows hover + scroll Q adjustment on peaking 2D EQ graph nodes (`Peak 1–5`, with subtle hover cue and automatic node selection), **Shift + scroll** fine adjustment (`~1.4%` Freq, `0.1 dB` Gain, exact `±0.1` Q, including OS horizontal-axis remapping), and Android two-finger pinch-to-Q (`newQ = (startQ / scale).clamp(0.1, 16.0)`) with single-finger drag freeze across pinch transitions — all routed through the existing coalescing `MvaveEqPreviewThrottler` and dirty-tracking pipeline.
 - **Milestone 6A (`787b1fa`)**: Cross-platform custom app icons (Windows `.ico`, Android adaptive/legacy mipmaps, Linux GTK runtime icon) and unified `DeviceConnectionCoordinator` + `DeviceConflictDialog` auto-connect/hotplug detection (verified on Linux Mint).
 - **Milestone 6B (`9681121`)**: SonicIR one-click Restore from `_baffle_backup/` (full set or single slot, verbatim byte restore) and live M-Vave 9-band parametric EQ 2D graph editor (2D graph interaction and reboot persistence verified on Linux Mint).
 - **Milestone 6C (`c675e4a`)**: Fail-closed Android release keystore signing in GitHub Actions CI (all 4 repository signing secrets saved by the repo owner) and read-only M-Vave `readChunkSize` benchmark (Linux Mint `IR-BOX_010` display `05` / wire `4`, 8,192 B, CRC32 `D40558A9`, 0 errors: `128` B = `630.6 ms` / `12,990 B/s` vs `512` B = `216.7 ms` / `37,802 B/s`).
 - **Milestone 6D (`7236f06`)**: Promoted `MethodChannelMvaveTransport.defaultReadChunkSize` from `128` B to **`512` B** (~2.9× faster, keeping configurable `128` B fallback, `128` B benchmark baseline, and `173` B write chunks); full 32-slot Linux backup verified at `512` B in ~5 seconds.
 - **Wide-Desktop Short-Window Scroll Fix (`593eed9`)**: Replaced nested `SliverFillRemaining` / `440 px` floor in `MvaveManagerView` with an `Expanded` two-pane `Row` so both panes scroll independently on short wide windows (`1280x540` regression test added; verified on Linux).
 
-**Deferred / Untested Hardware Checks at `v0.6.0`**:
-- M-Vave EQ live audio listening pass (Linux)
+**Deferred / Untested Hardware Checks at `v0.6.1`**:
+- M-Vave EQ v0.6.1 desktop wheel & hover-node Q feel + live audio listening pass (Linux)
+- M-Vave EQ v0.6.1 Android two-finger pinch-to-Q touch check (Android)
 - Dual-device SonicIR + M-Vave conflict dialog (Linux)
 - SonicIR restore / power-cycle (Linux)
-- Windows runtime (including `512` B reads)
-- Android runtime (including `512` B reads)
+- Windows runtime (including `512` B reads & desktop EQ wheel interactions)
+- Android runtime (including `512` B reads & pinch-to-Q)
 
 *(Pre-existing deferred Android build warnings: `AGP 9` deprecation notices and `MidiBridge.kt:376 registerDeviceCallback`.)* See [STATUS.md](STATUS.md) for the full roadmap and [docs/SMOKE_TEST.md](docs/SMOKE_TEST.md) for the verification checklist.

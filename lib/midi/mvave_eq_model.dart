@@ -31,6 +31,356 @@ abstract final class MvaveEqLimits {
   static const int maxQTenths = 160; // Q 16.0
   static const int defaultPeakQTenths = 5; // Q 0.5
   static const double defaultSampleRate = 44100.0;
+
+  /// Standard mouse-wheel delta per notch (in logical pixels) used to scale
+  /// desktop scroll-wheel steps across Linux GTK and Windows Win32.
+  static const double wheelNotchPx = 120.0;
+
+  /// Maximum effective notches applied per single scroll event so fast wheel
+  /// flicks never jump end-to-end.
+  static const int maxWheelNotchesPerEvent = 3;
+
+  /// Normalized logarithmic step per wheel notch for Frequency (`20 Hz..20 kHz`).
+  static const double freqWheelStepNorm = 0.02;
+
+  /// Fine normalized logarithmic step per notch for Frequency (Shift+scroll,
+  /// ~1.4% per notch; guaranteed `±1 Hz` minimum when not at bounds).
+  static const double freqWheelFineStepNorm = 0.002;
+
+  /// Linear gain step per wheel notch in tenths of a dB (`5` = `0.5 dB`).
+  static const int gainWheelStepTenthsDb = 5;
+
+  /// Fine linear gain step per notch in tenths of a dB (Shift+scroll, `1` =
+  /// `0.1 dB`, exact hardware minimum step).
+  static const int gainWheelFineStepTenthsDb = 1;
+
+  /// Normalized logarithmic step per wheel notch for Q (`0.1..16.0`).
+  static const double qWheelStepNorm = 0.04;
+
+  /// Fine Q step per notch in tenths (Shift+scroll, `1` = `0.1`, exact
+  /// hardware minimum step).
+  static const int qWheelFineStepTenths = 1;
+
+  /// Accumulated logical pixel delta per step for smooth / trackpad scroll
+  /// gestures (`PointerPanZoomUpdateEvent` or smooth/small `PointerScrollEvent`).
+  static const double smoothScrollStepPx = 32.0;
+
+  /// Minimum absolute pixel delta for a non-trackpad `PointerScrollEvent` to be
+  /// treated as an immediate discrete mouse-wheel notch (covers Linux GTK
+  /// ~48–53 px and Windows Win32 100–120 px notches while smoothing smaller
+  /// touchpad ticks).
+  static const double discreteWheelMinDeltaPx = 40.0;
+
+  /// Idle gap after which partial smooth-scroll accumulator remainder resets.
+  static const Duration smoothScrollIdleReset = Duration(milliseconds: 250);
+}
+
+/// Converts a quantized frequency (`20..20000` Hz) to normalized `[0.0, 1.0]`
+/// logarithmic slider position.
+double mvaveEqFreqToNorm(int freqHz) {
+  final minLog = math.log(MvaveEqLimits.minFreqHz);
+  final span = math.log(MvaveEqLimits.maxFreqHz) - minLog;
+  final clamped =
+      freqHz.clamp(MvaveEqLimits.minFreqHz, MvaveEqLimits.maxFreqHz);
+  return ((math.log(clamped) - minLog) / span).clamp(0.0, 1.0);
+}
+
+/// Converts a normalized `[0.0, 1.0]` logarithmic slider position to quantized
+/// integer Hz (`20..20000`).
+int mvaveEqNormToFreq(double norm) {
+  final t = norm.clamp(0.0, 1.0);
+  final hz = MvaveEqLimits.minFreqHz *
+      math.exp(t * math.log(MvaveEqLimits.maxFreqHz / MvaveEqLimits.minFreqHz));
+  return hz.round().clamp(MvaveEqLimits.minFreqHz, MvaveEqLimits.maxFreqHz);
+}
+
+/// Converts a quantized Q in tenths (`1..160`, i.e., `0.1..16.0`) to
+/// normalized `[0.0, 1.0]` logarithmic slider position.
+double mvaveEqQToNorm(int qTenths) {
+  final minLog = math.log(MvaveEqLimits.minQTenths);
+  final span = math.log(MvaveEqLimits.maxQTenths) - minLog;
+  final clamped =
+      qTenths.clamp(MvaveEqLimits.minQTenths, MvaveEqLimits.maxQTenths);
+  return ((math.log(clamped) - minLog) / span).clamp(0.0, 1.0);
+}
+
+/// Converts a normalized `[0.0, 1.0]` logarithmic slider position to quantized
+/// Q in tenths (`1..160`, i.e., `0.1..16.0`).
+int mvaveEqNormToQ(double norm) {
+  final t = norm.clamp(0.0, 1.0);
+  final q = MvaveEqLimits.minQTenths *
+      math.exp(
+        t * math.log(MvaveEqLimits.maxQTenths / MvaveEqLimits.minQTenths),
+      );
+  return q.round().clamp(MvaveEqLimits.minQTenths, MvaveEqLimits.maxQTenths);
+}
+
+/// Resolves the effective scalar scroll delta from a 2D scroll vector `(dx, dy)`.
+///
+/// Normally returns [dy]. When [shiftPressed] is true (OS Shift+scroll often
+/// remaps vertical scroll onto the horizontal axis) and [dy] is zero or
+/// negligible compared to [dx] (`|dy| < |dx| * 0.25`), falls back to [dx].
+///
+/// Sign convention matches `PointerScrollEvent.scrollDelta`: negative increases
+/// the parameter/Q, positive decreases it. For `PointerPanZoomUpdateEvent`,
+/// pass `dx: -panDelta.dx, dy: -panDelta.dy` to match Flutter's `Scrollable`.
+double resolveMvaveEqScrollDelta({
+  required double dx,
+  required double dy,
+  required bool shiftPressed,
+}) {
+  final safeDx = dx.isFinite ? dx : 0.0;
+  final safeDy = dy.isFinite ? dy : 0.0;
+  if (shiftPressed &&
+      safeDx != 0.0 &&
+      (safeDy == 0.0 || safeDy.abs() < safeDx.abs() * 0.25)) {
+    return safeDx;
+  }
+  return safeDy;
+}
+
+/// Computes the signed, clamped wheel notch count for a vertical scroll delta.
+///
+/// Scroll up (`scrollDeltaDy < 0`) yields a positive count (`+1..+3`);
+/// scroll down (`scrollDeltaDy > 0`) yields a negative count (`-1..-3`).
+int mvaveEqWheelSignedNotches(double scrollDeltaDy) {
+  if (!scrollDeltaDy.isFinite || scrollDeltaDy == 0.0) {
+    return 0;
+  }
+  final magnitude = (scrollDeltaDy.abs() / MvaveEqLimits.wheelNotchPx)
+      .round()
+      .clamp(1, MvaveEqLimits.maxWheelNotchesPerEvent);
+  return scrollDeltaDy < 0 ? magnitude : -magnitude;
+}
+
+/// Per-control accumulator smoothing small trackpad/touchpad scroll deltas
+/// (`PointerPanZoomUpdateEvent` or smooth/small `PointerScrollEvent`) while
+/// letting discrete mouse wheel notches step immediately on the first tick.
+class MvaveEqScrollAccumulator {
+  MvaveEqScrollAccumulator({
+    this.stepThresholdPx = MvaveEqLimits.smoothScrollStepPx,
+    this.discreteMinDeltaPx = MvaveEqLimits.discreteWheelMinDeltaPx,
+    this.idleReset = MvaveEqLimits.smoothScrollIdleReset,
+  });
+
+  final double stepThresholdPx;
+  final double discreteMinDeltaPx;
+  final Duration idleReset;
+
+  double _accumulatedPx = 0.0;
+  Object? _lastTargetKey;
+  bool? _lastFine;
+  Duration? _lastTimestamp;
+
+  /// Clears any partial remainder and context state.
+  void reset() {
+    _accumulatedPx = 0.0;
+    _lastTargetKey = null;
+    _lastFine = null;
+    _lastTimestamp = null;
+  }
+
+  /// Consumes an effective scroll [deltaPx] (negative = increase, positive =
+  /// decrease) and returns the signed notch count (`-3..+3`, or `0` while
+  /// accumulating below [stepThresholdPx]).
+  int consume({
+    required double deltaPx,
+    required bool isTrackpad,
+    required bool fine,
+    required Object targetKey,
+    required Duration timestamp,
+  }) {
+    if (!deltaPx.isFinite || deltaPx == 0.0) {
+      return 0;
+    }
+
+    // Classic discrete mouse-wheel ticks respond immediately on the first tick.
+    if (!isTrackpad && deltaPx.abs() >= discreteMinDeltaPx) {
+      reset();
+      return mvaveEqWheelSignedNotches(deltaPx);
+    }
+
+    final bool targetChanged =
+        _lastTargetKey != null && _lastTargetKey != targetKey;
+    final bool fineChanged = _lastFine != null && _lastFine != fine;
+    final bool idleExpired = _lastTimestamp != null &&
+        (timestamp - _lastTimestamp!).abs() > idleReset;
+    final bool directionChanged =
+        _accumulatedPx != 0.0 && (_accumulatedPx.sign != deltaPx.sign);
+
+    if (targetChanged || fineChanged || idleExpired || directionChanged) {
+      _accumulatedPx = 0.0;
+    }
+
+    _lastTargetKey = targetKey;
+    _lastFine = fine;
+    _lastTimestamp = timestamp;
+
+    _accumulatedPx += deltaPx;
+    final rawSteps = (_accumulatedPx.abs() / stepThresholdPx).floor();
+    if (rawSteps <= 0) {
+      return 0;
+    }
+
+    final sign = _accumulatedPx < 0 ? 1 : -1;
+    if (rawSteps > MvaveEqLimits.maxWheelNotchesPerEvent) {
+      _accumulatedPx = 0.0;
+      return sign * MvaveEqLimits.maxWheelNotchesPerEvent;
+    }
+
+    _accumulatedPx -= _accumulatedPx.sign * rawSteps * stepThresholdPx;
+    return sign * rawSteps;
+  }
+}
+
+/// Steps a quantized EQ Frequency (`20..20000` Hz) by [signedNotches].
+///
+/// When [fine] is true (Shift+scroll), uses `0.002` normalized log-span per
+/// notch (~1.4%) instead of `0.02`, guaranteeing at least `±1 Hz` when not
+/// already at a bound.
+int stepMvaveEqFreqByNotches(
+  int currentHz,
+  int signedNotches, {
+  bool fine = false,
+}) {
+  final clampedCurrent =
+      currentHz.clamp(MvaveEqLimits.minFreqHz, MvaveEqLimits.maxFreqHz);
+  if (signedNotches == 0) return clampedCurrent;
+
+  final stepNorm = fine
+      ? MvaveEqLimits.freqWheelFineStepNorm
+      : MvaveEqLimits.freqWheelStepNorm;
+  final nextNorm =
+      (mvaveEqFreqToNorm(clampedCurrent) + signedNotches * stepNorm)
+          .clamp(0.0, 1.0);
+  var nextHz = mvaveEqNormToFreq(nextNorm);
+  if (nextHz == clampedCurrent) {
+    final direction = signedNotches > 0 ? 1 : -1;
+    nextHz = (clampedCurrent + direction)
+        .clamp(MvaveEqLimits.minFreqHz, MvaveEqLimits.maxFreqHz);
+  }
+  return nextHz;
+}
+
+/// Steps a quantized EQ Frequency (`20..20000` Hz) for a desktop scroll-wheel
+/// event (`scrollDeltaDy < 0` increases, `scrollDeltaDy > 0` decreases).
+int stepMvaveEqFreqForScroll(
+  int currentHz,
+  double scrollDeltaDy, {
+  bool fine = false,
+}) {
+  return stepMvaveEqFreqByNotches(
+    currentHz,
+    mvaveEqWheelSignedNotches(scrollDeltaDy),
+    fine: fine,
+  );
+}
+
+/// Steps a quantized EQ Gain (`-120..+120` tenths dB) by [signedNotches].
+///
+/// Normal mode steps by `0.5 dB` (`5` tenths) per notch; [fine] mode
+/// (Shift+scroll) steps by `0.1 dB` (`1` tenth, exact hardware minimum).
+int stepMvaveEqGainByNotches(
+  int currentTenthsDb,
+  int signedNotches, {
+  bool fine = false,
+}) {
+  final clampedCurrent = currentTenthsDb.clamp(
+    MvaveEqLimits.minGainTenthsDb,
+    MvaveEqLimits.maxGainTenthsDb,
+  );
+  if (signedNotches == 0) return clampedCurrent;
+
+  final stepTenths = fine
+      ? MvaveEqLimits.gainWheelFineStepTenthsDb
+      : MvaveEqLimits.gainWheelStepTenthsDb;
+  return (clampedCurrent + signedNotches * stepTenths).clamp(
+    MvaveEqLimits.minGainTenthsDb,
+    MvaveEqLimits.maxGainTenthsDb,
+  );
+}
+
+/// Steps a quantized EQ Gain (`-120..+120` tenths dB) for a desktop
+/// scroll-wheel event (`0.5 dB` normal, `0.1 dB` fine).
+int stepMvaveEqGainForScroll(
+  int currentTenthsDb,
+  double scrollDeltaDy, {
+  bool fine = false,
+}) {
+  return stepMvaveEqGainByNotches(
+    currentTenthsDb,
+    mvaveEqWheelSignedNotches(scrollDeltaDy),
+    fine: fine,
+  );
+}
+
+/// Steps a quantized EQ Q (`1..160` tenths, i.e., `0.1..16.0`) by
+/// [signedNotches].
+///
+/// Normal mode uses `0.04` normalized log-span per notch; [fine] mode
+/// (Shift+scroll) steps by exact `±0.1` (`1` raw unit, hardware minimum).
+int stepMvaveEqQByNotches(
+  int currentQTenths,
+  int signedNotches, {
+  bool fine = false,
+}) {
+  final clampedCurrent =
+      currentQTenths.clamp(MvaveEqLimits.minQTenths, MvaveEqLimits.maxQTenths);
+  if (signedNotches == 0) return clampedCurrent;
+
+  if (fine) {
+    return (clampedCurrent +
+            signedNotches * MvaveEqLimits.qWheelFineStepTenths)
+        .clamp(MvaveEqLimits.minQTenths, MvaveEqLimits.maxQTenths);
+  }
+
+  final nextNorm = (mvaveEqQToNorm(clampedCurrent) +
+          signedNotches * MvaveEqLimits.qWheelStepNorm)
+      .clamp(0.0, 1.0);
+  var nextQ = mvaveEqNormToQ(nextNorm);
+  if (nextQ == clampedCurrent) {
+    final direction = signedNotches > 0 ? 1 : -1;
+    nextQ = (clampedCurrent + direction)
+        .clamp(MvaveEqLimits.minQTenths, MvaveEqLimits.maxQTenths);
+  }
+  return nextQ;
+}
+
+/// Steps a quantized EQ Q (`1..160` tenths, i.e., `0.1..16.0`) for a desktop
+/// scroll-wheel event (`scrollDeltaDy < 0` increases Q, `scrollDeltaDy > 0`
+/// decreases Q).
+int stepMvaveEqQForScroll(
+  int currentQTenths,
+  double scrollDeltaDy, {
+  bool fine = false,
+}) {
+  return stepMvaveEqQByNotches(
+    currentQTenths,
+    mvaveEqWheelSignedNotches(scrollDeltaDy),
+    fine: fine,
+  );
+}
+
+/// Computes the quantized Q in tenths (`1..160`) for a two-finger pinch scale
+/// gesture: `newQ = (startQ / scale).clamp(0.1, 16.0)`.
+///
+/// Spreading fingers apart (`scale > 1.0`) lowers Q (wider bell); pinching
+/// fingers together (`scale < 1.0`) raises Q (narrower bell).
+int computeMvaveEqPinchQTenths({
+  required double startQ,
+  required double scale,
+}) {
+  const minQ = MvaveEqLimits.minQTenths / 10.0;
+  const maxQ = MvaveEqLimits.maxQTenths / 10.0;
+  if (!startQ.isFinite || !scale.isFinite || scale <= 0.0) {
+    return (startQ.isFinite ? startQ * 10.0 : MvaveEqLimits.defaultPeakQTenths)
+        .round()
+        .clamp(MvaveEqLimits.minQTenths, MvaveEqLimits.maxQTenths);
+  }
+  final nextQ = (startQ / scale).clamp(minQ, maxQ);
+  return (nextQ * 10.0)
+      .round()
+      .clamp(MvaveEqLimits.minQTenths, MvaveEqLimits.maxQTenths);
 }
 
 /// Immutable decoded model for one of the 9 M-Vave EQ bands (`index 0..8`).

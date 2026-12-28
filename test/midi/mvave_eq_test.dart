@@ -316,5 +316,144 @@ void main() {
       expect(persisted.padding2, baseline.padding2);
     });
   });
+
+  group('EQ wheel step & pinch Q math', () {
+    test('only Peak 1–5 (indices 2..6) support editable Q in 0x1C00 codec', () {
+      final bands = decodeMvaveEqBands(MvaveEqBlock.factoryDefault());
+      expect(bands, hasLength(9));
+      for (final band in bands) {
+        final expectedSupportsQ = band.index >= 2 && band.index <= 6;
+        expect(
+          band.supportsQ,
+          expectedSupportsQ,
+          reason: 'Band ${band.bandNumber} (${band.displayName})',
+        );
+      }
+    });
+
+    test('wheel steps follow direction, clamp at bounds, and cap large flicks', () {
+      // Frequency: up increases, down decreases, clamps at 20..20000, caps flicks.
+      expect(stepMvaveEqFreqForScroll(1000, -120), greaterThan(1000));
+      expect(stepMvaveEqFreqForScroll(1000, 120), lessThan(1000));
+      expect(stepMvaveEqFreqForScroll(20, 120), 20);
+      expect(stepMvaveEqFreqForScroll(20, -120), greaterThan(20));
+      expect(stepMvaveEqFreqForScroll(20000, -120), 20000);
+      expect(stepMvaveEqFreqForScroll(1000, -5000), lessThan(3000));
+
+      // Gain: 0.5 dB (5 tenths) per notch, clamps at -120..+120, caps flicks to 3 notches (1.5 dB).
+      expect(stepMvaveEqGainForScroll(0, -120), 5);
+      expect(stepMvaveEqGainForScroll(0, 120), -5);
+      expect(stepMvaveEqGainForScroll(0, -53), 5);
+      expect(stepMvaveEqGainForScroll(120, -120), 120);
+      expect(stepMvaveEqGainForScroll(-120, 120), -120);
+      expect(stepMvaveEqGainForScroll(0, -5000), 15);
+      expect(stepMvaveEqGainForScroll(0, 5000), -15);
+
+      // Q: log-feel steps, up increases, down decreases, clamps at 1..160, never stalls at 0.1.
+      expect(stepMvaveEqQForScroll(5, -120), 6);
+      expect(stepMvaveEqQForScroll(5, 120), 4);
+      expect(stepMvaveEqQForScroll(1, -120), 2);
+      expect(stepMvaveEqQForScroll(1, 120), 1);
+      expect(stepMvaveEqQForScroll(160, -120), 160);
+      expect(stepMvaveEqQForScroll(5, -5000), lessThan(20));
+    });
+
+    test('pinch Q math follows (startQ / scale).clamp(0.1, 16.0)', () {
+      // Pinch in (scale < 1) narrows bell (higher Q); spread out (scale > 1) widens bell (lower Q).
+      expect(computeMvaveEqPinchQTenths(startQ: 0.5, scale: 0.5), 10); // Q 1.0
+      expect(computeMvaveEqPinchQTenths(startQ: 1.0, scale: 2.0), 5); // Q 0.5
+      expect(computeMvaveEqPinchQTenths(startQ: 0.5, scale: 0.01), 160); // Q 16.0 clamp
+      expect(computeMvaveEqPinchQTenths(startQ: 0.5, scale: 20.0), 1); // Q 0.1 clamp
+    });
+
+    test('fine: true step math provides fine Freq (~1.4%, min ±1 Hz), ±0.1 dB Gain, and exact ±0.1 Q with bounds clamping', () {
+      // Frequency: normal ~14.8% (1000 -> 1148), fine ~1.4% (1000 -> 1014 / 986).
+      final normalUp = stepMvaveEqFreqForScroll(1000, -120);
+      final fineUp = stepMvaveEqFreqForScroll(1000, -120, fine: true);
+      final fineDown = stepMvaveEqFreqForScroll(1000, 120, fine: true);
+      expect(fineUp, 1014);
+      expect(fineDown, 986);
+      expect(fineUp - 1000, lessThan(normalUp - 1000));
+      // Minimum ±1 Hz at low end, clamped at min/max.
+      expect(stepMvaveEqFreqForScroll(20, -120, fine: true), 21);
+      expect(stepMvaveEqFreqForScroll(20, 120, fine: true), 20);
+      expect(stepMvaveEqFreqForScroll(20000, -120, fine: true), 20000);
+      expect(stepMvaveEqFreqForScroll(20000, 120, fine: true), lessThan(20000));
+
+      // Gain: exact ±0.1 dB (1 tenth) per notch in fine mode, clamped at ±12.0 dB.
+      expect(stepMvaveEqGainForScroll(0, -120, fine: true), 1);
+      expect(stepMvaveEqGainForScroll(0, 120, fine: true), -1);
+      expect(stepMvaveEqGainForScroll(120, -120, fine: true), 120);
+      expect(stepMvaveEqGainForScroll(-120, 120, fine: true), -120);
+
+      // Q: exact ±0.1 (1 raw unit) in fine mode even at high Q, clamped at 0.1..16.0.
+      expect(stepMvaveEqQForScroll(40, -120, fine: true), 41); // Q 4.0 -> 4.1
+      expect(stepMvaveEqQForScroll(40, 120, fine: true), 39); // Q 4.0 -> 3.9
+      expect(stepMvaveEqQForScroll(40, -120, fine: false), greaterThan(45));
+      expect(stepMvaveEqQForScroll(1, 120, fine: true), 1);
+      expect(stepMvaveEqQForScroll(1, -120, fine: true), 2);
+      expect(stepMvaveEqQForScroll(160, -120, fine: true), 160);
+      expect(stepMvaveEqQForScroll(160, 120, fine: true), 159);
+    });
+
+    test('resolveMvaveEqScrollDelta handles Shift horizontal-axis remapping', () {
+      // Without Shift, horizontal-only scroll is ignored (returns 0).
+      expect(resolveMvaveEqScrollDelta(dx: -120, dy: 0, shiftPressed: false), 0.0);
+      expect(resolveMvaveEqScrollDelta(dx: 0, dy: -120, shiftPressed: false), -120.0);
+
+      // With Shift, vertical stays primary when non-negligible; falls back to dx when dy is 0 or negligible.
+      expect(resolveMvaveEqScrollDelta(dx: 0, dy: -120, shiftPressed: true), -120.0);
+      expect(resolveMvaveEqScrollDelta(dx: -120, dy: 0, shiftPressed: true), -120.0);
+      expect(resolveMvaveEqScrollDelta(dx: 120, dy: 0, shiftPressed: true), 120.0);
+      expect(resolveMvaveEqScrollDelta(dx: -40, dy: 2, shiftPressed: true), -40.0);
+      expect(resolveMvaveEqScrollDelta(dx: 4, dy: -40, shiftPressed: true), -40.0);
+    });
+
+    test('MvaveEqScrollAccumulator smooths trackpad ticks, caps flicks, and resets on context change', () {
+      final acc = MvaveEqScrollAccumulator();
+      var ts = const Duration(milliseconds: 100);
+
+      // Discrete mouse wheel responds immediately on first tick.
+      expect(
+        acc.consume(deltaPx: -120, isTrackpad: false, fine: false, targetKey: 4, timestamp: ts),
+        1,
+      );
+      expect(
+        acc.consume(deltaPx: -53, isTrackpad: false, fine: false, targetKey: 4, timestamp: ts),
+        1,
+      );
+
+      // Smooth 8 px ticks need 4 ticks to reach 32 px threshold.
+      expect(acc.consume(deltaPx: -8, isTrackpad: true, fine: false, targetKey: 4, timestamp: ts), 0);
+      expect(acc.consume(deltaPx: -8, isTrackpad: true, fine: false, targetKey: 4, timestamp: ts), 0);
+      expect(acc.consume(deltaPx: -8, isTrackpad: true, fine: false, targetKey: 4, timestamp: ts), 0);
+      expect(acc.consume(deltaPx: -8, isTrackpad: true, fine: false, targetKey: 4, timestamp: ts), 1);
+
+      // Direction reversal resets partial remainder cleanly.
+      expect(acc.consume(deltaPx: -24, isTrackpad: true, fine: false, targetKey: 4, timestamp: ts), 0);
+      expect(acc.consume(deltaPx: 20, isTrackpad: true, fine: false, targetKey: 4, timestamp: ts), 0);
+      expect(acc.consume(deltaPx: 12, isTrackpad: true, fine: false, targetKey: 4, timestamp: ts), -1);
+
+      // Target/band change resets partial remainder.
+      acc.reset();
+      expect(acc.consume(deltaPx: -24, isTrackpad: true, fine: false, targetKey: 4, timestamp: ts), 0);
+      expect(acc.consume(deltaPx: -16, isTrackpad: true, fine: false, targetKey: 5, timestamp: ts), 0);
+
+      // Shift-state change resets partial remainder.
+      acc.reset();
+      expect(acc.consume(deltaPx: -24, isTrackpad: true, fine: false, targetKey: 5, timestamp: ts), 0);
+      expect(acc.consume(deltaPx: -16, isTrackpad: true, fine: true, targetKey: 5, timestamp: ts), 0);
+
+      // Idle gap > 250 ms resets partial remainder.
+      acc.reset();
+      expect(acc.consume(deltaPx: -24, isTrackpad: true, fine: true, targetKey: 5, timestamp: ts), 0);
+      ts += const Duration(milliseconds: 300);
+      expect(acc.consume(deltaPx: -16, isTrackpad: true, fine: true, targetKey: 5, timestamp: ts), 0);
+
+      // Huge flick caps at 3 notches and clears overflow remainder.
+      expect(acc.consume(deltaPx: -500, isTrackpad: true, fine: false, targetKey: 4, timestamp: ts), 3);
+      expect(acc.consume(deltaPx: -8, isTrackpad: true, fine: false, targetKey: 4, timestamp: ts), 0);
+    });
+  });
 }
 
