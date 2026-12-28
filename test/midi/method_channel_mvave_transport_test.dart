@@ -48,12 +48,20 @@ void main() {
           .setMockMethodCallHandler(channel, null);
     });
 
-    test('defaults readChunkSize to conservative 128 B', () async {
+    test('defaults readChunkSize to 512 B and supports explicit 128 B override',
+        () async {
       final transport = MethodChannelMvaveTransport(channel: channel);
       addTearDown(transport.dispose);
 
-      expect(MethodChannelMvaveTransport.defaultReadChunkSize, 128);
-      expect(transport.readChunkSize, 128);
+      expect(MethodChannelMvaveTransport.defaultReadChunkSize, 512);
+      expect(transport.readChunkSize, 512);
+
+      final fallbackTransport = MethodChannelMvaveTransport(
+        channel: channel,
+        readChunkSize: 128,
+      );
+      addTearDown(fallbackTransport.dispose);
+      expect(fallbackTransport.readChunkSize, 128);
     });
 
     test('isSupported handles true, false, and MissingPluginException', () async {

@@ -110,11 +110,13 @@
 - [x] **Linux Mint GTK Runtime Window Icon (6A Live Test, 2026-12-25)**: Visually verified on desktop.
 - [x] **Linux Mint M-Vave IR Box Auto-Detect & Hotplug (6A Live Test, 2026-12-25)**: Live auto-detect, read-only memory load on plug-in, hotplugging (disconnect and reconnect), and manual Disconnect suppression (stays disconnected until physically unplugged and plugged back in) verified.
 - [ ] **Dual-Device SonicIR + M-Vave Conflict Dialog**: Live hardware verification with both SonicIR and M-Vave IR Box attached simultaneously pending (SonicIR not on hand during 6A/6B).
-- [ ] **Windows `.zip` + WinMM MIDI + App Icon**: Extract/launch, PowerShell `-STA` pickers, Win32 `WM_DROPFILES` drag-and-drop (non-elevated), SonicIR sync preview/backup, WinMM M-Vave USB-MIDI runtime check, and `.ico` visual check *(Windows WinMM C++ compiles cleanly in GitHub Actions CI; hands-on Windows hardware test pending)*.
-- [ ] **Android SAF + `MidiManager` + Adaptive Icon**: APK sideload, USB-OTG SAF drive grant/sync (`FILELIST` removal + `_baffle_backup/`), SonicIR Restore over SAF, system WAV picker, narrow-screen layout, Rig Banks, Tone Shaping export, Android `MidiManager` USB-OTG runtime check, and adaptive/legacy launcher icon visual check *(Android Kotlin compiles cleanly in GitHub Actions CI; hands-on Android hardware test pending)*.
+- [ ] **Windows `.zip` + WinMM MIDI + App Icon**: Extract/launch, PowerShell `-STA` pickers, Win32 `WM_DROPFILES` drag-and-drop (non-elevated), SonicIR sync preview/backup, WinMM M-Vave USB-MIDI runtime check (including verifying `512` B `defaultReadChunkSize` via **Read Benchmark**), and `.ico` visual check *(Windows WinMM C++ compiles cleanly in GitHub Actions CI; hands-on Windows hardware test pending)*.
+- [ ] **Android SAF + `MidiManager` + Adaptive Icon**: APK sideload, USB-OTG SAF drive grant/sync (`FILELIST` removal + `_baffle_backup/`), SonicIR Restore over SAF, system WAV picker, narrow-screen layout, Rig Banks, Tone Shaping export, Android `MidiManager` USB-OTG runtime check (including verifying `512` B `defaultReadChunkSize` via **Read Benchmark**), and adaptive/legacy launcher icon visual check *(Android Kotlin compiles cleanly in GitHub Actions CI; hands-on Android hardware test pending)*.
 - [ ] **Sonicake SonicIR Power-Cycle & Restore**: Full 11-slot write (`3,116`-byte WAVs), `_baffle_backup/` archiving, one-click Restore (full & single-slot) live check, `FILELIST` removal, safe eject, and power-cycle audio playback check across all 11 dial positions *(SonicIR not on hand during 6B)*.
 - [x] **Linux Mint M-Vave IR Box 9-Band Parametric EQ (6B Live Test, 2026-12-26 — Partial)**: 2D EQ graph renders cleanly and functions correctly, and saved EQ curve persists across pedal reboot and reloads in Baffle.
 - [ ] **Linux Mint M-Vave IR Box 9-Band EQ Live Audio Listening Pass**: Pending (no instrument at hand during 6B testing to hear the EQ tone changes directly).
+- [x] **Linux Mint M-Vave IR Box Read Chunk Benchmark (6D Live Test, 2026-12-28)**: Verified read-only benchmark on `IR-BOX_010` (display `05` / wire `4`, 8,192 B block, 2 passes/candidate, 0 errors across all 6 sizes `[128, 192, 240, 256, 384, 512]`, exact CRC32 `D40558A9` match): `128` B averaged `630.6 ms` (`12,990 B/s`) vs `512` B at `216.7 ms` (`37,802 B/s`, ~2.9× faster).
+- [ ] **Linux Mint Full 32-Slot M-Vave Backup at `512` B**: Pending live verification of a full 32-slot backup using the promoted `512` B `defaultReadChunkSize`.
 
 ## Milestone 5C-2B: Backup-Gated Single-Slot IR Upload, Verification & Slot Restore *(Complete)*
 - [x] Added `LoadedMvaveBackupSlot` and `MvaveBackupService.readVerifiedSlot` (`lib/services/mvave_backup_service.dart`) verifying full 32-slot directory integrity, exact `8,192`-byte slot size, `patch`/`CAB\0` magic, and IEEE 802.3 CRC32 against `manifest.json`.
@@ -170,10 +172,21 @@
   - Added unit & widget tests in `test/midi/mvave_read_benchmark_test.dart` covering all-pass, truncated read, single-byte CRC32 corruption, timeout handling, zero write/save/refresh assertion, default `128 B` check, and dialog Copy Report UI.
   - Unreported hardware checks remain clearly marked pending above (M-Vave EQ live audio pass, dual-device SonicIR + M-Vave conflict dialog, SonicIR restore/power-cycle, Windows runtime, Android runtime).
 
+## Milestone 6D: Promote M-Vave Default `readChunkSize` to `512` B *(Complete — Version `0.5.0+4`)*
+- [x] **Linux Mint Live Benchmark Verification (2026-12-28)**: Verified read-only benchmark on `IR-BOX_010` (display `05` / wire `4`, 8,192 B block, 2 passes/candidate, 0 errors across all 6 candidate sizes `[128, 192, 240, 256, 384, 512]`, exact CRC32 `D40558A9` match across every size):
+  - `128` B baseline/candidate: `630.6 ms` avg (`12,990 B/s`).
+  - `512` B candidate: `216.7 ms` avg (`37,802 B/s`, ~2.9× faster), evenly dividing 8,192 B into 16 exact chunks with zero remainder and staying well inside protocol `MvaveAddress.maxReadChunk` (`1,000` B) and native `4,096` B RX buffers.
+- [x] **Production Default Promotion** (`lib/midi/method_channel_mvave_transport.dart`, `lib/midi/mvave_read_benchmark.dart`, `lib/ui/widgets/mvave_read_benchmark_dialog.dart`):
+  - Promoted `MethodChannelMvaveTransport.defaultReadChunkSize` from `128` B to `512` B while keeping `readChunkSize` configurable via constructor (so `readChunkSize: 128` remains available as an explicit fallback).
+  - Kept `mvaveBenchmarkBaselineChunkSize` explicitly at `128` B while printing the live `MethodChannelMvaveTransport.defaultReadChunkSize` (`512` B) in both the plain-text benchmark report header and `MvaveReadBenchmarkDialog`, and keeping `[128, 192, 240, 256, 384, 512]` as candidates.
+  - Verified zero unintended changes to M-Vave write/safety logic (`writeChunkSize = 173` B, `cab_on == 0x00` vs `0xFF`, `0x1C15` reserved byte preservation, `Refresh(1)`/`Refresh(2)`, backup-gated writes), single-request 544-byte name table reads, `probePorts()`, and non-multiple remainder reads.
+  - **Platform Note**: `512` B is verified on **Linux Mint only** so far; Windows WinMM and Android `MidiManager` remain untested at `512` B (the built-in **Read Benchmark** tool is available for verification on those platforms).
+- [x] **Unit & Widget Tests**: Updated `test/midi/method_channel_mvave_transport_test.dart`, `test/midi/mvave_read_benchmark_test.dart`, and `test/midi/mvave_client_test.dart` confirming default `512` B, explicit `128` B override, 16 exact chunks for 8,192 B reads, clean remainder handling on non-multiple block lengths (and unsplit 544 B name table), and `512` B default / `128` B baseline in the benchmark report & dialog. Version held at **`0.5.0+4`** with zero third-party runtime dependencies.
+
 ## Milestone 6 Candidates *(Deferred / Planned)*
 - [x] **Custom Cross-Platform App Icons** *(Completed in Milestone 6A above)*.
 - [x] **Android Release Keystore Signing** *(Completed in Milestone 6C above)*.
 - [x] **SonicIR One-Click Restore** *(Completed in Milestone 6B above — live hardware check pending)*.
 - [x] **Live 9-Band M-Vave Onboard EQ Editing** *(Completed in Milestone 6B above — UI & reboot persistence verified live on Linux Mint; live audio listening pass pending)*.
-- [x] **Optional `readChunkSize` Benchmarking / Tuning** *(Completed in Milestone 6C above — default stays `128` B)*.
+- [x] **Optional `readChunkSize` Benchmarking / Tuning** *(Benchmark added in 6C; default promoted to `512` B in 6D after Linux Mint verification)*.
 - [ ] **Future Packaging**: Optional Linux `.deb` packaging polish.

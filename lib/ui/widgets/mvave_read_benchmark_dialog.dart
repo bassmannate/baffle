@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../midi/method_channel_mvave_transport.dart';
 import '../../midi/mvave_read_benchmark.dart';
 
 /// Callback that executes a read-only M-Vave `readChunkSize` benchmark.
@@ -142,7 +143,7 @@ class _MvaveReadBenchmarkDialogState extends State<MvaveReadBenchmarkDialog> {
                   Text(
                     'Slot ${report.displaySlotLabel} (wire ${report.wireSlot}) • '
                     'Native SysEx ceiling ${report.nativeSysExCeilingBytes} B • '
-                    'Default chunk ${report.baselineChunkSize} B',
+                    'Default chunk ${MethodChannelMvaveTransport.defaultReadChunkSize} B',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: scheme.onSurfaceVariant,
                     ),

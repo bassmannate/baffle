@@ -112,9 +112,10 @@ class MvaveMidiBridgeException extends MvaveMidiException {
 /// Zero-dependency [MvaveMidiTransport] backed by `MethodChannel('baffle/midi')`.
 ///
 /// Enforces [MvaveSafetyGuard.validateOutgoingSysEx] before forwarding any
-/// bytes to native OS MIDI layers, uses a conservative default
-/// [readChunkSize] of `128` bytes, and fails pending waiters immediately on
-/// disconnect or close instead of hanging until timeout.
+/// bytes to native OS MIDI layers, defaults [readChunkSize] to `512` bytes
+/// (verified on Linux Mint IR-BOX_010; configurable down to `128` bytes if a
+/// platform needs a conservative fallback), and fails pending waiters
+/// immediately on disconnect or close instead of hanging until timeout.
 class MethodChannelMvaveTransport implements MvaveMidiTransport {
   MethodChannelMvaveTransport({
     MethodChannel? channel,
@@ -135,8 +136,11 @@ class MethodChannelMvaveTransport implements MvaveMidiTransport {
   /// Shared native platform channel name on Linux, Windows, and Android.
   static const String channelName = 'baffle/midi';
 
-  /// Conservative default READ chunk size matching `mvave-irbox-tools`.
-  static const int defaultReadChunkSize = 128;
+  /// Default READ (`0x23`) chunk size (`512` B; divides 8,192 B slots into 16
+  /// exact chunks and sits well below `MvaveAddress.maxReadChunk` = 1,000 B
+  /// and native 4,096 B RX buffers). Pass `readChunkSize: 128` to the
+  /// constructor if a platform needs the conservative fallback.
+  static const int defaultReadChunkSize = 512;
 
   /// Maximum queued unread SysEx messages retained in memory.
   static const int maxQueuedMessages = 256;

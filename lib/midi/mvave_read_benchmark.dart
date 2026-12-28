@@ -33,9 +33,9 @@ const int mvaveNativeMaxSysExBytes = 16384;
 /// Native per-read chunk buffer size on Linux (ALSA) and Windows (WinMM).
 const int mvaveNativeReadBufferBytes = 4096;
 
-/// Production baseline chunk size (remains 128 B in [MethodChannelMvaveTransport]).
-const int mvaveBenchmarkBaselineChunkSize =
-    MethodChannelMvaveTransport.defaultReadChunkSize;
+/// Conservative baseline reference chunk size (`128` B) used to verify all
+/// candidate chunk sizes byte-for-byte and by CRC32.
+const int mvaveBenchmarkBaselineChunkSize = 128;
 
 /// Default candidate chunk sizes evaluated by [MvaveReadBenchmark].
 const List<int> mvaveBenchmarkDefaultCandidates = <int>[

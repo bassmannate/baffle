@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:baffle/midi/fake_mvave_transport.dart';
+import 'package:baffle/midi/method_channel_mvave_transport.dart';
 import 'package:baffle/midi/mvave_client.dart';
 import 'package:baffle/midi/mvave_preset_codec.dart';
 import 'package:baffle/midi/mvave_protocol.dart';
@@ -483,6 +484,78 @@ void main() {
       expect(
         await Directory('${tempDir.path}/cancelled_backup').exists(),
         isFalse,
+      );
+    });
+
+    test('readChunkSize 512 issues 16 exact chunks for 8,192 B and handles non-multiple remainders cleanly', () async {
+      final client512 = MvaveIrBoxClient(
+        transport: transport,
+        backupService: backupService,
+        logger: logger,
+        readChunkSize: MethodChannelMvaveTransport.defaultReadChunkSize,
+      );
+      expect(client512.readChunkSize, 512);
+
+      // 1. Full 8,192 B raw-flash slot read -> 16 exact 512 B chunks, 0 short read.
+      const wireSlot = 4; // display 05
+      final beforeFlash = transport.sentFrames.length;
+      final slotBytes = await client512.readRawFlashSlot(wireSlot);
+      expect(slotBytes.length, MvavePresetLayout.presetLength);
+      expect(slotBytes, equals(transport.flashSlotBytes(wireSlot)));
+
+      final flashReads = transport.sentFrames
+          .sublist(beforeFlash)
+          .where((f) => f.rawFrame[2] == MvaveCommand.read)
+          .toList();
+      expect(flashReads, hasLength(16));
+      final baseAddr =
+          MvaveAddress.rawFlashBase + wireSlot * MvavePresetLayout.presetLength;
+      for (int i = 0; i < 16; i++) {
+        final frame = flashReads[i].rawFrame;
+        final addr = _u32Le(frame, 7);
+        final len = frame[11] | (frame[12] << 8);
+        expect(addr, baseAddr + i * 512);
+        expect(len, 512);
+      }
+
+      // 2. 544-byte name table read remains a single unsplit 544 B request.
+      final beforeNames = transport.sentFrames.length;
+      final rawNameTable = await client512.readNameTableRaw();
+      expect(rawNameTable.length, MvavePresetLayout.nameTableLength);
+      final nameReads = transport.sentFrames
+          .sublist(beforeNames)
+          .where((f) => f.rawFrame[2] == MvaveCommand.read)
+          .toList();
+      expect(nameReads, hasLength(1));
+      expect(_u32Le(nameReads.single.rawFrame, 7), MvaveAddress.nameTable);
+      expect(
+        nameReads.single.rawFrame[11] | (nameReads.single.rawFrame[12] << 8),
+        MvavePresetLayout.nameTableLength,
+      );
+
+      // 3. Non-multiple partial working-copy read (544 B -> [512, 32]) handles
+      //    final remainder cleanly without truncating or over-reading.
+      final beforePartial = transport.sentFrames.length;
+      final partial = await client512.readWorkingCopyRange(0x0010, 544);
+      expect(partial.length, 544);
+      expect(
+        partial,
+        equals(transport.workingCopyBytes.sublist(0x0010, 0x0010 + 544)),
+      );
+      final partialReads = transport.sentFrames
+          .sublist(beforePartial)
+          .where((f) => f.rawFrame[2] == MvaveCommand.read)
+          .toList();
+      expect(partialReads, hasLength(2));
+      expect(_u32Le(partialReads[0].rawFrame, 7), 0x0010);
+      expect(
+        partialReads[0].rawFrame[11] | (partialReads[0].rawFrame[12] << 8),
+        512,
+      );
+      expect(_u32Le(partialReads[1].rawFrame, 7), 0x0010 + 512);
+      expect(
+        partialReads[1].rawFrame[11] | (partialReads[1].rawFrame[12] << 8),
+        32,
       );
     });
   });

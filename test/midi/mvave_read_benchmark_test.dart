@@ -128,11 +128,18 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('MvaveReadBenchmark', () {
-    test('default production MethodChannelMvaveTransport readChunkSize stays 128',
-        () {
-      expect(MethodChannelMvaveTransport.defaultReadChunkSize, 128);
+    test(
+        'default production MethodChannelMvaveTransport readChunkSize is 512 '
+        'while benchmark baseline stays 128', () {
+      expect(MethodChannelMvaveTransport.defaultReadChunkSize, 512);
+      expect(mvaveBenchmarkBaselineChunkSize, 128);
       final transport = MethodChannelMvaveTransport();
-      expect(transport.readChunkSize, 128);
+      addTearDown(transport.dispose);
+      expect(transport.readChunkSize, 512);
+
+      final overrideTransport = MethodChannelMvaveTransport(readChunkSize: 128);
+      addTearDown(overrideTransport.dispose);
+      expect(overrideTransport.readChunkSize, 128);
     });
 
     test('all candidate sizes pass byte-for-byte with zero write/save/refresh',
@@ -150,6 +157,7 @@ void main() {
       );
 
       expect(report.baselineOk, isTrue);
+      expect(report.baselineChunkSize, 128);
       expect(report.baselineByteLength, MvavePresetLayout.presetLength);
       expect(report.results.length, mvaveBenchmarkDefaultCandidates.length);
       for (final result in report.results) {
@@ -171,7 +179,8 @@ void main() {
       final text = report.formatPlainTextReport();
       expect(text, contains('Baffle M-Vave Read Chunk Benchmark (Read-Only)'));
       expect(text, contains('native SysEx 16384 B'));
-      expect(text, contains('Production default readChunkSize: 128 B'));
+      expect(text, contains('Production default readChunkSize: 512 B'));
+      expect(text, contains('Baseline (128 B): PASS'));
       expect(text, contains('PASS'));
     });
 
@@ -308,6 +317,8 @@ void main() {
         ),
       );
 
+      expect(find.textContaining('Default chunk 512 B'), findsOneWidget);
+      expect(find.textContaining('Baseline (128 B):'), findsOneWidget);
       expect(find.text('Chunk B'), findsOneWidget);
       expect(find.text('Status'), findsOneWidget);
       expect(find.text('Avg ms'), findsOneWidget);
