@@ -99,6 +99,7 @@ class MvaveEqEditor extends StatelessWidget {
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           // Header
           Wrap(
@@ -221,6 +222,7 @@ class MvaveEqEditor extends StatelessWidget {
 
           // Selected-Band Controls Card
           Container(
+            key: const ValueKey<String>('mvave_eq_selected_band_card'),
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
               color: const Color(0xFF10131B),
@@ -233,6 +235,7 @@ class MvaveEqEditor extends StatelessWidget {
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
               children: <Widget>[
                 Row(
                   children: <Widget>[

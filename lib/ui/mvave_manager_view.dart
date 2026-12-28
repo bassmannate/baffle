@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
@@ -162,6 +161,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   late final SafBridge _safBridge;
   late final IrProcessor _previewProcessor;
   late final TextEditingController _slotNameController;
+  late final ScrollController _slotListScrollController;
+  late final ScrollController _inspectorScrollController;
 
   StreamSubscription<String>? _disconnectSub;
   StreamSubscription<List<String>>? _fileDropSub;
@@ -292,6 +293,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     _safBridge = widget.safBridge ?? const MethodChannelSafBridge();
     _previewProcessor = IrProcessor(logger: DiagnosticLogger(capacity: 1));
     _slotNameController = TextEditingController();
+    _slotListScrollController = ScrollController();
+    _inspectorScrollController = ScrollController();
     _transport = widget.transportFactory?.call() ??
         MethodChannelMvaveTransport(logger: _logger);
     _eqPreviewThrottler = MvaveEqPreviewThrottler<_EqPreviewPayload>(
@@ -349,6 +352,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
     _fileDropSub?.cancel();
     _fileDropSub = null;
     _slotNameController.dispose();
+    _slotListScrollController.dispose();
+    _inspectorScrollController.dispose();
     if (_transport is MethodChannelMvaveTransport) {
       unawaited(_transport.dispose());
     } else if (_transport.isOpen) {
@@ -1674,40 +1679,57 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                 ),
               ),
               Expanded(
-                child: LayoutBuilder(
-                  builder: (context, bodyConstraints) {
-                    final workspaceHeight =
-                        math.max(440.0, bodyConstraints.maxHeight - 190.0);
-                    return CustomScrollView(
-                      slivers: <Widget>[
-                        SliverPadding(
-                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 0),
-                          sliver: SliverToBoxAdapter(child: summaryCard),
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 16),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      SizedBox(
+                        width: 340,
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 16),
+                          child: _buildSlotListContainer(theme, scheme),
                         ),
-                        const SliverToBoxAdapter(child: SizedBox(height: 8)),
-                        SliverToBoxAdapter(child: dspBar),
-                        const SliverToBoxAdapter(child: SizedBox(height: 10)),
-                        SliverFillRemaining(
-                          hasScrollBody: false,
-                          child: SizedBox(
-                            height: workspaceHeight,
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                              child: Row(
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Scrollbar(
+                          controller: _inspectorScrollController,
+                          thumbVisibility: true,
+                          child: ScrollConfiguration(
+                            behavior: ScrollConfiguration.of(context).copyWith(
+                              scrollbars: false,
+                            ),
+                            child: SingleChildScrollView(
+                              key: const ValueKey<String>(
+                                'mvave_inspector_scroll_view',
+                              ),
+                              controller: _inspectorScrollController,
+                              primary: false,
+                              padding: const EdgeInsets.fromLTRB(0, 0, 16, 24),
+                              child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
+                                mainAxisSize: MainAxisSize.min,
                                 children: <Widget>[
-                                  SizedBox(
-                                    width: 340,
-                                    child: _buildSlotListContainer(theme, scheme),
+                                  Semantics(
+                                    container: true,
+                                    child: summaryCard,
                                   ),
-                                  const SizedBox(width: 14),
-                                  Expanded(
-                                    child: SingleChildScrollView(
-                                      child: _buildInspectorPanel(
-                                        theme,
-                                        scheme,
-                                        compact: false,
-                                      ),
+                                  const SizedBox(height: 8),
+                                  Semantics(
+                                    container: true,
+                                    child: ClipRRect(
+                                      borderRadius: BorderRadius.circular(12),
+                                      child: dspBar,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
+                                  Semantics(
+                                    container: true,
+                                    child: _buildInspectorPanel(
+                                      theme,
+                                      scheme,
+                                      compact: false,
                                     ),
                                   ),
                                 ],
@@ -1715,9 +1737,9 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
                             ),
                           ),
                         ),
-                      ],
-                    );
-                  },
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ],
@@ -2360,12 +2382,23 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
           ),
           const Divider(height: 1),
           Expanded(
-            child: ListView.builder(
-              key: const ValueKey<String>('mvave_slots_list'),
-              padding: const EdgeInsets.all(8),
-              itemCount: MvavePresetLayout.slotCount,
-              itemBuilder: (context, index) =>
-                  _buildSlotRow(theme, scheme, index),
+            child: Scrollbar(
+              controller: _slotListScrollController,
+              thumbVisibility: true,
+              child: ScrollConfiguration(
+                behavior: ScrollConfiguration.of(context).copyWith(
+                  scrollbars: false,
+                ),
+                child: ListView.builder(
+                  key: const ValueKey<String>('mvave_slots_list'),
+                  controller: _slotListScrollController,
+                  primary: false,
+                  padding: const EdgeInsets.all(8),
+                  itemCount: MvavePresetLayout.slotCount,
+                  itemBuilder: (context, index) =>
+                      _buildSlotRow(theme, scheme, index),
+                ),
+              ),
             ),
           ),
         ],
