@@ -116,7 +116,7 @@
 - [x] **Linux Mint M-Vave IR Box 9-Band Parametric EQ (6B Live Test, 2026-12-26 — Partial)**: 2D EQ graph renders cleanly and functions correctly, and saved EQ curve persists across pedal reboot and reloads in Baffle.
 - [ ] **Linux Mint M-Vave IR Box 9-Band EQ Live Audio Listening Pass**: Pending (no instrument at hand during 6B testing to hear the EQ tone changes directly).
 - [x] **Linux Mint M-Vave IR Box Read Chunk Benchmark (6D Live Test, 2026-12-28)**: Verified read-only benchmark on `IR-BOX_010` (display `05` / wire `4`, 8,192 B block, 2 passes/candidate, 0 errors across all 6 sizes `[128, 192, 240, 256, 384, 512]`, exact CRC32 `D40558A9` match): `128` B averaged `630.6 ms` (`12,990 B/s`) vs `512` B at `216.7 ms` (`37,802 B/s`, ~2.9× faster).
-- [ ] **Linux Mint Full 32-Slot M-Vave Backup at `512` B**: Pending live verification of a full 32-slot backup using the promoted `512` B `defaultReadChunkSize`.
+- [x] **Linux Mint Full 32-Slot M-Vave Backup at `512` B**: Verified live on Linux Mint — full 32-slot backup completed cleanly at `512` B in ~5 seconds.
 
 ## Milestone 5C-2B: Backup-Gated Single-Slot IR Upload, Verification & Slot Restore *(Complete)*
 - [x] Added `LoadedMvaveBackupSlot` and `MvaveBackupService.readVerifiedSlot` (`lib/services/mvave_backup_service.dart`) verifying full 32-slot directory integrity, exact `8,192`-byte slot size, `patch`/`CAB\0` magic, and IEEE 802.3 CRC32 against `manifest.json`.
@@ -183,7 +183,24 @@
   - **Platform Note**: `512` B is verified on **Linux Mint only** so far; Windows WinMM and Android `MidiManager` remain untested at `512` B (the built-in **Read Benchmark** tool is available for verification on those platforms).
 - [x] **Unit & Widget Tests**: Updated `test/midi/method_channel_mvave_transport_test.dart`, `test/midi/mvave_read_benchmark_test.dart`, and `test/midi/mvave_client_test.dart` confirming default `512` B, explicit `128` B override, 16 exact chunks for 8,192 B reads, clean remainder handling on non-multiple block lengths (and unsplit 544 B name table), and `512` B default / `128` B baseline in the benchmark report & dialog. Version held at **`0.5.0+4`** with zero third-party runtime dependencies.
 
-## Milestone 6 Candidates *(Deferred / Planned)*
+## Milestone 6 Release Prep: Wide-Desktop Scroll Fix & `v0.6.0` (`0.6.0+5`) *(Complete)*
+- [x] **Wide-Desktop Short-Window Scrolling Fix (`593eed9`)**: Replaced `SliverFillRemaining` / `440 px` floor in `MvaveManagerView` wide-desktop layout with an `Expanded` two-pane `Row` so both the preset list and inspector/EQ pane scroll independently on short wide windows; added `1280x540` regression test and verified live on Linux.
+- [x] **Android Release Signing Secrets Configured**: All 4 required GitHub Actions repository secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) saved by the repo owner; `.github/workflows/ci.yml` audited for `v0.6.0` tag matching, fail-closed tag behavior, `apksigner`/`keytool` debug-cert rejection, temp keystore cleanup, and 4-asset + `SHA256SUMS.txt` publishing.
+- [x] **Milestone 6 Summary & Version Bump (`0.6.0+5`)**:
+  - **6A (`787b1fa`)**: Cross-platform app icons, `DeviceConnectionCoordinator` + `DeviceConflictDialog` (verified on Linux Mint).
+  - **6B (`9681121`)**: SonicIR one-click Restore from `_baffle_backup/`, live M-Vave 9-band parametric EQ 2D graph editor (UI & reboot persistence verified on Linux Mint).
+  - **6C (`c675e4a`)**: Android release keystore signing in CI + read-only M-Vave `readChunkSize` benchmark (Linux Mint `IR-BOX_010` display `05` / wire `4`, 8,192 B, CRC32 `D40558A9`, 0 errors: `128` B = `630.6 ms` / `12,990 B/s` vs `512` B = `216.7 ms` / `37,802 B/s`).
+  - **6D (`7236f06`)**: `defaultReadChunkSize` promoted to `512` B with configurable `128` B fallback and `128` B benchmark baseline; full 32-slot Linux backup verified at `512` B in ~5 seconds.
+  - Bumped version from `0.5.0+4` to `0.6.0+5` in `pubspec.yaml` and `lib/core/app_info.dart` (strictly zero third-party runtime dependencies) and updated `README.md`, `STATUS.md`, and `docs/SMOKE_TEST.md`.
+- [x] **Deferred / Untested Hardware Checks Remaining at `v0.6.0`**:
+  - M-Vave EQ live audio pass (Linux)
+  - Dual-device SonicIR + M-Vave conflict dialog (Linux)
+  - SonicIR restore / power-cycle (Linux)
+  - Windows runtime (including `512` B reads)
+  - Android runtime (including `512` B reads)
+- [x] **Pre-Existing Deferred Android Build Warnings**: `AGP 9` deprecation notices and `MidiBridge.kt:376 registerDeviceCallback` deprecation remain documented and deferred (no behavior changes in release prep).
+
+## Milestone 6 Candidates *(Completed / Post-v0.6.0)*
 - [x] **Custom Cross-Platform App Icons** *(Completed in Milestone 6A above)*.
 - [x] **Android Release Keystore Signing** *(Completed in Milestone 6C above)*.
 - [x] **SonicIR One-Click Restore** *(Completed in Milestone 6B above — live hardware check pending)*.

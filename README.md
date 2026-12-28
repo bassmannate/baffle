@@ -16,8 +16,8 @@ Available artifacts per release:
 
 ## Supported Hardware Targets
 
-- **Sonicake SonicIR** *(Hardware-verified · v0.5.0 beta target)*: USB mass storage, 11 dial slots (`01 `–`11 `), 44.1 kHz / 24-bit / mono uncompressed PCM WAV, 1024 samples (`3,116` bytes), automatic `FILELIST` re-index cleanup, optional pre-baked HPF/LPF/3-band EQ tone shaping.
-- **M-Vave IR Box** *(Live-verified on Linux Mint · v0.5.0 beta target)*: USB-MIDI 1.0 SysEx protocol (`4353:4b4d` `"SINCO"`, no USB mass storage; 32 slots, 44.1 kHz / 24-bit / mono / 2,048-sample IRs in 8,192-byte preset blocks) with zero-dependency native bridges (Linux ALSA RawMIDI, Windows WinMM, Android `MidiManager`), hard safety refusals (`MvaveSafetyGuard`), USB-MIDI read/inspect, verified 32-slot local CRC32 backup, backup-gated single-slot IR write with mandatory post-save raw-flash read-back verification, single-slot Restore from verified backup, and live 9-band parametric EQ editing (interactive 2D node graph, color-coordinated band chips, selected-band sliders, throttled `Refresh(2)`/`Refresh(1)` RAM preview, Revert, and backup-gated Save + read-back verification preserving `0x1C15` verbatim; *automated tests verified — live hardware EQ check pending*). BLE and bulk 32-slot restore remain deferred. *(Windows WinMM and Android `MidiManager` compile cleanly in GitHub Actions CI; hands-on runtime hardware tests on Windows and Android remain pending.)*
+- **Sonicake SonicIR** *(Hardware-verified · v0.6.0 beta target)*: USB mass storage, 11 dial slots (`01 `–`11 `), 44.1 kHz / 24-bit / mono uncompressed PCM WAV, 1024 samples (`3,116` bytes), automatic `FILELIST` re-index cleanup, optional pre-baked HPF/LPF/3-band EQ tone shaping, and one-click `_baffle_backup/` Restore.
+- **M-Vave IR Box** *(Live-verified on Linux Mint · v0.6.0 beta target)*: USB-MIDI 1.0 SysEx protocol (`4353:4b4d` `"SINCO"`, no USB mass storage; 32 slots, 44.1 kHz / 24-bit / mono / 2,048-sample IRs in 8,192-byte preset blocks) with zero-dependency native bridges (Linux ALSA RawMIDI, Windows WinMM, Android `MidiManager`), hard safety refusals (`MvaveSafetyGuard`), USB-MIDI read/inspect (`512` B default read chunk size with `128` B fallback), verified 32-slot local CRC32 backup (verified in ~5 seconds on Linux Mint at `512` B), backup-gated single-slot IR write with mandatory post-save raw-flash read-back verification, single-slot Restore from verified backup, and live 9-band parametric EQ editing (interactive 2D node graph, color-coordinated band chips, selected-band sliders, throttled `Refresh(2)`/`Refresh(1)` RAM preview, Revert, and backup-gated Save + read-back verification preserving `0x1C15` verbatim; *2D EQ UI and reboot persistence verified on Linux Mint — live audio listening pass pending*). BLE and bulk 32-slot restore remain deferred. *(Windows WinMM and Android `MidiManager` compile cleanly in GitHub Actions CI; hands-on runtime hardware tests on Windows and Android remain pending.)*
 
 ## Zero-Dependency Architecture
 
@@ -90,21 +90,21 @@ Download `SHA256SUMS.txt` alongside your platform archive from the GitHub Releas
   ```
 - **Windows (PowerShell)**:
   ```powershell
-  Get-FileHash .\baffle-windows-x64-v0.5.0.zip -Algorithm SHA256
+  Get-FileHash .\baffle-windows-x64-v0.6.0.zip -Algorithm SHA256
   ```
   Compare the printed hash with the matching line in `SHA256SUMS.txt`.
 
 ### Install Release Artifacts
 - **Linux AppImage (`Baffle-<version>-x86_64.AppImage`)** *(recommended portable single-file executable)*:
   ```bash
-  chmod +x Baffle-0.5.0-x86_64.AppImage
-  ./Baffle-0.5.0-x86_64.AppImage
+  chmod +x Baffle-0.6.0-x86_64.AppImage
+  ./Baffle-0.6.0-x86_64.AppImage
   ```
-  *(Requires standard GTK3 runtime libraries; if FUSE is unavailable on your distro, run with `APPIMAGE_EXTRACT_AND_RUN=1 ./Baffle-0.5.0-x86_64.AppImage`. Install `zenity` or `kdialog` for native file/folder pickers.)*
+  *(Requires standard GTK3 runtime libraries; if FUSE is unavailable on your distro, run with `APPIMAGE_EXTRACT_AND_RUN=1 ./Baffle-0.6.0-x86_64.AppImage`. Install `zenity` or `kdialog` for native file/folder pickers.)*
 - **Linux Tarball (`baffle-linux-x64-<version>.tar.gz`)**:
   ```bash
-  tar -xzf baffle-linux-x64-v0.5.0.tar.gz
-  cd baffle-linux-x64-v0.5.0
+  tar -xzf baffle-linux-x64-v0.6.0.tar.gz
+  cd baffle-linux-x64-v0.6.0
   ./baffle
   ```
   *(Requires standard GTK3 runtime libraries; install `zenity` or `kdialog` for native file/folder pickers.)*
@@ -147,4 +147,18 @@ flutter test
 
 ## Current Status
 
-**Milestone 6D Complete (`0.5.0+4`)**: Builds on released **`v0.5.0`** (`b2e5d6b`), **Milestone 6A** (`787b1fa`, custom cross-platform icons & auto-connect/conflict resolution), **Milestone 6B** (SonicIR One-Click Restore & Live M-Vave 9-Band Parametric EQ Editor), and **Milestone 6C** (Android release keystore signing & read-only M-Vave `readChunkSize` benchmark). Milestone 6D promotes `MethodChannelMvaveTransport.defaultReadChunkSize` from `128` B to **`512` B** based on the **2026-12-28** Linux Mint read-only benchmark on `IR-BOX_010` (display `05` / wire `4`, 8,192 B block, 2 passes/candidate, 0 errors across all 6 sizes, exact CRC32 `D40558A9` match; `128` B averaged `630.6 ms` / `12,990 B/s` vs `512` B at `216.7 ms` / `37,802 B/s` — ~2.9× faster, dividing 8,192 B into 16 exact chunks) — while keeping strictly **zero third-party runtime dependencies**, write chunks at `173` B, and version held at **`0.5.0+4`**. `512` B is verified on **Linux Mint only** so far; Windows WinMM and Android `MidiManager` remain untested at `512` B (the built-in **Read Benchmark** tool is available for verification). Physical checks pending: full 32-slot Linux backup at `512` B, M-Vave 9-band EQ live audio listening pass, dual-device SonicIR + M-Vave conflict dialog, SonicIR power-cycle & Restore, Windows `.zip`/WinMM/icon, and Android `.apk`/SAF/`MidiManager`/adaptive-icon. See [STATUS.md](STATUS.md) for the full roadmap and [docs/SMOKE_TEST.md](docs/SMOKE_TEST.md) for the verification checklist.
+**Milestone 6 Complete — Ready for `v0.6.0` (`0.6.0+5`)**: Builds on released **`v0.5.0`** (`b2e5d6b`) with strictly **zero third-party runtime dependencies**:
+- **Milestone 6A (`787b1fa`)**: Cross-platform custom app icons (Windows `.ico`, Android adaptive/legacy mipmaps, Linux GTK runtime icon) and unified `DeviceConnectionCoordinator` + `DeviceConflictDialog` auto-connect/hotplug detection (verified on Linux Mint).
+- **Milestone 6B (`9681121`)**: SonicIR one-click Restore from `_baffle_backup/` (full set or single slot, verbatim byte restore) and live M-Vave 9-band parametric EQ 2D graph editor (2D graph interaction and reboot persistence verified on Linux Mint).
+- **Milestone 6C (`c675e4a`)**: Fail-closed Android release keystore signing in GitHub Actions CI (all 4 repository signing secrets saved by the repo owner) and read-only M-Vave `readChunkSize` benchmark (Linux Mint `IR-BOX_010` display `05` / wire `4`, 8,192 B, CRC32 `D40558A9`, 0 errors: `128` B = `630.6 ms` / `12,990 B/s` vs `512` B = `216.7 ms` / `37,802 B/s`).
+- **Milestone 6D (`7236f06`)**: Promoted `MethodChannelMvaveTransport.defaultReadChunkSize` from `128` B to **`512` B** (~2.9× faster, keeping configurable `128` B fallback, `128` B benchmark baseline, and `173` B write chunks); full 32-slot Linux backup verified at `512` B in ~5 seconds.
+- **Wide-Desktop Short-Window Scroll Fix (`593eed9`)**: Replaced nested `SliverFillRemaining` / `440 px` floor in `MvaveManagerView` with an `Expanded` two-pane `Row` so both panes scroll independently on short wide windows (`1280x540` regression test added; verified on Linux).
+
+**Deferred / Untested Hardware Checks at `v0.6.0`**:
+- M-Vave EQ live audio listening pass (Linux)
+- Dual-device SonicIR + M-Vave conflict dialog (Linux)
+- SonicIR restore / power-cycle (Linux)
+- Windows runtime (including `512` B reads)
+- Android runtime (including `512` B reads)
+
+*(Pre-existing deferred Android build warnings: `AGP 9` deprecation notices and `MidiBridge.kt:376 registerDeviceCallback`.)* See [STATUS.md](STATUS.md) for the full roadmap and [docs/SMOKE_TEST.md](docs/SMOKE_TEST.md) for the verification checklist.

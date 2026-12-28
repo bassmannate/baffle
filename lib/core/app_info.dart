@@ -4,7 +4,7 @@ abstract final class AppInfo {
   static const String appName = 'Baffle';
 
   /// Application version matching `pubspec.yaml`.
-  static const String appVersion = '0.5.0+4';
+  static const String appVersion = '0.6.0+5';
 
   /// Reverse-DNS application identifier (matches Android applicationId).
   static const String appId = 'io.github.bassmannate.baffle';
