@@ -12,14 +12,17 @@ class MainActivity : FlutterActivity() {
 
     private var safBridge: SafUsbBridge? = null
     private var midiBridge: MidiBridge? = null
+    private var bleBridge: BleBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         safBridge?.dispose()
         midiBridge?.dispose()
+        bleBridge?.dispose()
         val bridge = SafUsbBridge(this)
         safBridge = bridge
         midiBridge = MidiBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        bleBridge = BleBridge(this, flutterEngine.dartExecutor.binaryMessenger)
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -50,7 +53,20 @@ class MainActivity : FlutterActivity() {
         super.onActivityResult(requestCode, resultCode, data)
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (bleBridge?.onRequestPermissionsResult(requestCode, permissions, grantResults) == true) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
     override fun onDestroy() {
+        bleBridge?.dispose()
+        bleBridge = null
         midiBridge?.dispose()
         midiBridge = null
         safBridge?.dispose()

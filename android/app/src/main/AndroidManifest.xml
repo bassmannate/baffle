@@ -1,6 +1,20 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Optional MIDI hardware feature so devices without MIDI can still install. -->
     <uses-feature android:name="android.software.midi" android:required="false" />
+    <!-- Optional BLE hardware feature so devices without BLE can still install. -->
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+
+    <!-- Legacy Bluetooth & Location permissions required for BLE scanning on Android <= 11 (API <= 30). -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+
+    <!-- Modern Bluetooth permissions for Android 12+ (API 31+); neverForLocation avoids location prompts. -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
     <application
         android:label="baffle"
         android:name="${applicationName}"

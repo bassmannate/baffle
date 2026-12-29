@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../dsp/ir_processor.dart';
@@ -26,6 +26,7 @@ import '../services/saf_bridge.dart';
 import 'mvave_confirm_dialogs.dart';
 import 'widgets/dsp_control_bar.dart';
 import 'widgets/ir_waveform_preview.dart';
+import 'widgets/mvave_ble_probe_dialog.dart';
 import 'widgets/mvave_eq_editor.dart';
 import 'widgets/mvave_read_benchmark_dialog.dart';
 
@@ -182,6 +183,7 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
   bool _isSavingEq = false;
   bool _isRevertingEq = false;
   bool _isBenchmarking = false;
+  bool _isProbingBle = false;
   bool? _lastReportedBusy;
   bool? _lastReportedDirty;
   int _lastHandledAutoConnectRequestId = -1;
@@ -252,7 +254,8 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
       _isRestoringSlot ||
       _isSavingEq ||
       _isRevertingEq ||
-      _isBenchmarking;
+      _isBenchmarking ||
+      _isProbingBle;
 
   bool get _hasUnsavedEqEdits {
     final block = _inspectedPreset;
@@ -1882,6 +1885,13 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
               ),
             ),
           ),
+          if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+            OutlinedButton.icon(
+              key: const ValueKey<String>('mvave_ble_probe_button'),
+              onPressed: _isBusy ? null : _openBleProbeDialog,
+              icon: const Icon(Icons.bluetooth_searching, size: 17),
+              label: const Text('BLE Probe (Read-Only)'),
+            ),
           OutlinedButton.icon(
             key: const ValueKey<String>('mvave_read_benchmark_button'),
             onPressed: (!_isConnected || _isBusy || _hasUnsavedEqEdits)
@@ -1916,6 +1926,32 @@ class _MvaveManagerViewState extends State<MvaveManagerView> {
         ],
       ),
     );
+  }
+
+  Future<void> _openBleProbeDialog() async {
+    if (_isBusy) {
+      return;
+    }
+    setState(() {
+      _isProbingBle = true;
+    });
+    _reportActivityIfChanged();
+    try {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => MvaveBleProbeDialog(
+          logger: _logger,
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isProbingBle = false;
+        });
+        _reportActivityIfChanged();
+      }
+    }
   }
 
   Future<void> _openReadBenchmarkDialog() async {
